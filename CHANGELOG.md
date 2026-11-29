@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.16.2] - 2026-11-29
+
+### 新增（DSNAP 软件资产块 `governed_software[]`）
+
+- `DiscoverySnapshot` 新增 `governed_software: Vec<GovernedSoftware>`（`#[serde(default)]`），
+  记录 **agent 侧筛过的**「值得管的软件」，不是全量包清单。
+- 新增 `GovernedSoftware` / `SoftwareListener`：按**部署位**聚合（`systemd_unit` / `container` /
+  `app_bundle` / `argv0` / `install_root` / `socket`），带主可执行文件、稳定监听端口、
+  包名与**声称版本**，以及 `roles` / `reasons` 两个筛选依据字段。
+- 与 `executables[]`（`ExecutableEvidence`，hash 指纹）**刻意分成两份**：前者回答「哪些软件
+  值得管、什么版本」，后者回答「这个二进制是不是官方制品」；可信度语义不同，不合并、
+  字段不复制，关联靠 `(host, anchor_kind, anchor_value)`。
+
+### 兼容性
+
+- 新 agentd 会**始终**序列化该键（为空也带空数组），因此读取方必须容错。atlas 适配层已按
+  `Option<Vec<_>>` 容错解析：键缺席 = 旧 agentd / 未采，不触发清扫；空数组 = 确实没有，触发清扫。
+
 ## [0.16.1] - 2026-11-28
 
 ### 新增（采集来源 kind `ContainerMetrics`）
