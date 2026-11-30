@@ -3,6 +3,34 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.0] - 2026-11-30
+
+### 新增（自定义采集目录：`ApplicationLog` 面 + 文件名后缀筛选）
+
+- **`WorkSpecSource.suffixes`**（默认空，不序列化）：只采文件名命中这些**字面后缀**的文件。
+  只对 `FileGlob` 有意义：`target` 是目录时（`/data/logs/myproj`），目录里往往混着归档 / 锁文件 /
+  socket；`exclude_globs` 是减法（列不全），后缀是**加法**。
+  - 匹配口径固定：大小写敏感、必须整段结尾（`app.log.1` 不命中 `log`）；`log` 与 `.log` 等价。
+  - 只影响**文件族**（目录 / glob）发现，显式单文件目标不按后缀筛。
+  - **非普通文件永不采**（子目录 / FIFO / socket / 断链 symlink），与后缀无关。
+- **`validate_suffixes` / `file_name_matches_suffixes`**：形状与匹配语义的**唯一来源**
+  （网关装载期、agentd 配置校验、管理 API 三处共用）。
+- **`LogsCapabilities.suffixes`**（默认空，目前只有 `literal`）：agent 能承接的后缀筛选方式。
+- **`CUSTOM_LOG_FAMILY = "ApplicationLog"` / `CUSTOM_LOG_UNIT_ID = "application-log"`**：
+  自定义目录由网关**按主机配置**物化成这一条固定单元（不在知识库目录里），
+  面与单元 id 需要一个稳定名字供帧、checkpoint 与排障文案对照。
+
+### 兼容性
+
+- 只增字段：老网关发来的 spec 没有 `suffixes`，`#[serde(default)]` 解成空。
+- ⚠ 反方向不兼容：旧 agentd 收到非空 `suffixes` 会 `deny_unknown_fields` 整份拒收。
+  所以网关派活时按 `LogsCapabilities.suffixes` **裁源**（不是去掉字段降级 —— 去掉后缀
+  等于“整个目录都采”，是放大采集面，不能替策展做这个决定）。
+- 发版顺序：本包先发 → api / metrics / validate → **gateway 必须先于 agentd**。
+  ⚠ 新 agentd 会在状态报文里带上 `logs_capabilities.suffixes`，而 `AgentStatusReport` 是
+  `deny_unknown_fields` 的：旧网关（< 0.61.0）收到会**整份拒收**，表现是「机器在线但显示离线」。
+  `wist-api/src/status/v1.rs` 文件头已写明同一条部署纪律。
+
 ## [0.16.2] - 2026-11-29
 
 ### 新增（DSNAP 软件资产块 `governed_software[]`）

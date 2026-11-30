@@ -114,6 +114,15 @@ pub struct LogsCapabilities {
     /// 旧 agentd 收到就 `deny_unknown_fields` 整份拒收 —— 网关必须在派活前裁掉来源。
     #[serde(default)]
     pub drop_if_contains: Vec<String>,
+    /// 能承接的文件名后缀筛选方式（`work::SUFFIX_MODES` 的子集，目前只有 `literal`）。
+    ///
+    /// 与 `filters` / `drop_if_contains` 同一条纪律：`WorkSpecSource.suffixes` 是新字段，
+    /// 旧 agentd 收到就 `deny_unknown_fields` 整份拒收。
+    ///
+    /// 但**降级方向不同**：去掉后缀等于“整个目录都采”（采量放大、可能把归档/非日志文件
+    /// 一起塞进数据面），所以缺这项能力时网关**裁源**，不是去掉字段。
+    #[serde(default)]
+    pub suffixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]

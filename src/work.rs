@@ -236,6 +236,24 @@ pub struct WorkSpecSource {
     /// 发一个空字段过去只会给旧机队添一种没必要的解析失败。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_globs: Vec<String>,
+    /// 只采文件名以这些**后缀**结尾的文件（默认空 = 不按后缀筛）。只对 `FileGlob` 有意义。
+    ///
+    /// 用途：`target` 是**目录**时（`/data/logs/myproj`），目录里往往同时有 `.gz` 归档、
+    /// `.pid`、`.sock`、子目录。`exclude_globs` 是**减法**（列全所有非目标形态永远列不全），
+    /// 这里给一个**加法**：只收命中后缀的普通文件，其余一律不采。
+    ///
+    /// 语义固定：
+    /// * 大小写敏感（`.log` 与 `.LOG` 是两个值，与容器名过滤同一口径）；
+    /// * 后缀可带前导点也可不带（`log` / `.log` 等价），比较时按去掉前导点后的值；
+    /// * 只影响**文件族**（目录 / glob）的发现：显式单文件目标不按后缀筛
+    ///   （那是“我就要这个文件”，不是“在这个目录里挑”）；
+    /// * **非普通文件永远不采**（子目录 / FIFO / socket / 断链 symlink），与后缀无关。
+    ///
+    /// 空数组不序列化：与 `exclude_globs` 同一个理由。非空时要求 agent 支持
+    /// `LogsCapabilities.suffixes`（`literal`），网关据此**裁源** ——
+    /// 去掉后缀等于“整个目录都采”，那是放大采集面，不能替策展做这个决定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（默认空）。只对 `FileGlob` 有意义。
     ///
     /// 空（两个列表都空）**不序列化**：与 `exclude_globs` 同一个理由 —— 旧 agent 的
@@ -717,6 +735,117 @@ pub fn validate_drop_if_contains(needles: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 后缀匹配的**求值方式**（能力词表的值）。
+///
+/// 目前只有字面后缀一种。以后若要支持“按正则挑文件名”，那是新的一项能力 ——
+/// 旧 agent 不该被当成“也懂正则”。
+pub const SUFFIX_MODE_LITERAL: &str = "literal";
+/// agentd 能承接的全部后缀匹配方式（目前只有字面后缀）。
+pub const SUFFIX_MODES: &[&str] = &[SUFFIX_MODE_LITERAL];
+
+/// `suffixes` 的条数上限：这是选源口子，不是让采集端维护一张扩展名表。
+pub const MAX_SUFFIXES: usize = 8;
+/// 单个后缀的长度上限（字节）。
+pub const MAX_SUFFIX_BYTES: usize = 32;
+
+/// 去掉前导点后的规范形式：`".log"` 与 `"log"` 是同一个后缀。
+fn canonical_suffix(suffix: &str) -> &str {
+    suffix.trim_start_matches('.')
+}
+
+/// 校验 `suffixes` 的形状：**文件名后缀**，不是 pattern、不是路径。
+///
+/// 网关装载期、agentd 配置校验、管理 API 三处共用同一口径。只拦“一定有意义不明”的形态：
+/// 空串（含只有点）/ 内部空白 / 路径分隔符 / 通配符 / 控制字符 / 过长 / 太多 / 规范化后重复。
+pub fn validate_suffixes(suffixes: &[String]) -> Result<(), String> {
+    if suffixes.len() > MAX_SUFFIXES {
+        return Err(format!(
+            "suffixes 条数过多（{}，上限 {MAX_SUFFIXES}）",
+            suffixes.len()
+        ));
+    }
+    for (index, suffix) in suffixes.iter().enumerate() {
+        if suffix.trim() != suffix {
+            return Err(format!("suffixes[{index}] {suffix:?} 带首尾空白"));
+        }
+        let canonical = canonical_suffix(suffix);
+        if canonical.is_empty() {
+            return Err(format!("suffixes[{index}] 是空串（只有点也不行）"));
+        }
+        if canonical.chars().any(char::is_whitespace) {
+            return Err(format!("suffixes[{index}] {suffix:?} 含空白"));
+        }
+        if canonical.contains(['/', '\\']) {
+            return Err(format!(
+                "suffixes[{index}] {suffix:?} 含路径分隔符（后缀不是路径）"
+            ));
+        }
+        if canonical.contains(['*', '?', '[', ']']) {
+            return Err(format!(
+                "suffixes[{index}] {suffix:?} 含通配符（这里是字面后缀，不是 pattern）"
+            ));
+        }
+        if canonical.chars().any(char::is_control) {
+            return Err(format!("suffixes[{index}] {suffix:?} 含控制字符"));
+        }
+        if canonical.len() > MAX_SUFFIX_BYTES {
+            return Err(format!(
+                "suffixes[{index}] 过长（{} 字节，上限 {MAX_SUFFIX_BYTES}）",
+                canonical.len()
+            ));
+        }
+        if suffixes[..index]
+            .iter()
+            .any(|previous| canonical_suffix(previous) == canonical)
+        {
+            return Err(format!("suffixes[{index}] {suffix:?} 重复"));
+        }
+    }
+    Ok(())
+}
+
+/// 这个**文件名**是否命中后缀表；空表 = 不过滤（全收）。
+///
+/// 大小写敏感、必须整段结尾匹配（`myapp.log` 命中 `log`，`myapp.log.1` 不命中）。
+/// 与 [`validate_suffixes`] 成对使用：未校验的值不应进这里（否则 `".log"` 之类的写法
+/// 会得到与采集端不一致的结果）。
+pub fn file_name_matches_suffixes(name: &str, suffixes: &[String]) -> bool {
+    if suffixes.is_empty() {
+        return true;
+    }
+    suffixes.iter().any(|suffix| {
+        let canonical = canonical_suffix(suffix);
+        // 空后缀不匹配任何东西（`validate_suffixes` 会拒，这里防未校验的调用点）。
+        !canonical.is_empty()
+            && name.len() > canonical.len()
+            && name.ends_with(canonical)
+            && name.as_bytes()[name.len() - canonical.len() - 1] == b'.'
+    })
+}
+
+/// 自定义采集目录（`ApplicationLog` 面）**单元 id 的前缀**。
+///
+/// 它不在知识库目录里：采集对象（目录 + 后缀）是每台机器单独配的，网关按
+/// “本机自定义日志源”物化成工作单元。
+///
+/// 一个来源一个单元（`application-log-<source_id>`），**而不是**一个单元装多条来源：
+/// agentd 的 `input_id` 是 `work-{family}-{unit}`，同一单元里增删一条来源会让其它来源的
+/// `input_id` 跟着变（后缀序号/无后缀）——checkpoint 失配、从头 tail，丢停机期间的字节。
+/// 按来源拆单元后，增删互不影响其他人的续读位置。
+pub const CUSTOM_LOG_UNIT_ID: &str = "application-log";
+
+/// 一条自定义采集目录对应的工作单元 id：`application-log-<source_id>`。
+///
+/// `source_id` 已在管理 API 上限定为 `[a-z0-9][a-z0-9-]{0,63}`，可直接拼进 id。
+pub fn custom_log_unit_id(source_id: &str) -> String {
+    format!("{CUSTOM_LOG_UNIT_ID}-{source_id}")
+}
+/// 自定义采集目录所属的采集面（“数据是什么”）。
+///
+/// 单开一面而不是塞进 `MiscSystem`：那是**系统**杂项；业务应用日志的量级、
+/// 保留期与下游消费者都不同，混进系统面会让两者的口径都无法成立。
+pub const CUSTOM_LOG_FAMILY: &str = "ApplicationLog";
+
 impl ContainerFilters {
     /// 四个列表都空 = 不过滤（空过滤器不上线，见 [`WorkSpecSource::filters`]）。
     pub fn is_empty(&self) -> bool {
@@ -947,6 +1076,13 @@ pub fn missing_log_capabilities(
                 && !declared_has(&declared.drop_if_contains, DROP_IF_CONTAINS_SUBSTRING)
             {
                 missing.push(format!("drop_if_contains:{DROP_IF_CONTAINS_SUBSTRING}"));
+            }
+            // 文件名后缀筛选：同样是新字段，旧 agentd 会把整份 spec 当未知字段拒收。
+            // 与 `drop_if_contains` 相反：网关对这项**裁源**（去掉后缀 = 整个目录都采，
+            // 那是把采集面放大，不能替策展做这个决定）。
+            if !source.suffixes.is_empty() && !declared_has(&declared.suffixes, SUFFIX_MODE_LITERAL)
+            {
+                missing.push(format!("suffixes:{SUFFIX_MODE_LITERAL}"));
             }
             Some(missing)
         }
@@ -1248,6 +1384,7 @@ mod tests {
             target: target.to_string(),
             multiline: multiline.to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: ContainerFilters::default(),
             drop_if_contains: Vec::new(),
         }
@@ -1288,6 +1425,7 @@ mod tests {
                 .iter()
                 .map(|m| m.to_string())
                 .collect(),
+            suffixes: SUFFIX_MODES.iter().map(|m| m.to_string()).collect(),
             ..LogsCapabilities::default()
         }
     }
@@ -1441,6 +1579,72 @@ mod tests {
             .collect();
         assert!(validate_drop_if_contains(&too_many).is_err());
         assert!(validate_drop_if_contains(&["dup".to_string(), "dup".to_string()]).is_err());
+    }
+
+    #[test]
+    fn suffixes_are_literal_file_name_tails_and_stay_out_of_the_wire_when_empty() {
+        let mut source = source("FileGlob", "/data/logs/myproj", "none");
+        assert!(
+            !serde_json::to_string(&source)
+                .expect("serialize")
+                .contains("suffixes")
+        );
+
+        source.suffixes = vec![".log".to_string(), "txt".to_string()];
+        let json = serde_json::to_string(&source).expect("serialize");
+        assert!(json.contains(r#""suffixes":[".log","txt"]"#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<WorkSpecSource>(&json).expect("parse"),
+            source
+        );
+
+        assert!(validate_suffixes(&[]).is_ok());
+        assert!(validate_suffixes(&["log".to_string(), ".txt".to_string()]).is_ok());
+        for bad in [
+            "", ".", " log", "log ", "a/b", "a\\b", "*.log", "lo?g", "a b",
+        ] {
+            assert!(
+                validate_suffixes(&[bad.to_string()]).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(validate_suffixes(&["x".repeat(MAX_SUFFIX_BYTES + 1)]).is_err());
+        let too_many: Vec<String> = (0..=MAX_SUFFIXES).map(|i| format!("s{i}")).collect();
+        assert!(validate_suffixes(&too_many).is_err());
+        // `log` 与 `.log` 规范化后是同一个值。
+        assert!(validate_suffixes(&["log".to_string(), ".log".to_string()]).is_err());
+
+        assert!(file_name_matches_suffixes("anything", &[]));
+        let suffixes = vec!["log".to_string(), ".txt".to_string()];
+        for good in ["app.log", "app.txt", "a.b.log"] {
+            assert!(file_name_matches_suffixes(good, &suffixes), "{good}");
+        }
+        // 大小写敏感；整段结尾；不能只命中一个前缀相同的名字。
+        // 空后缀（或只有点）不匹配任何东西，也不会越界。
+        assert!(!file_name_matches_suffixes("app.log", &[String::new()]));
+        assert!(!file_name_matches_suffixes("app.log", &[".".to_string()]));
+        for bad in ["app.LOG", "app.log.1", "application.logx", "log"] {
+            assert!(!file_name_matches_suffixes(bad, &suffixes), "{bad}");
+        }
+    }
+
+    #[test]
+    fn suffixes_are_a_capability_of_their_own_and_the_gateway_prunes_instead_of_degrading() {
+        // 新 agentd 之前：能力清单里没有 `suffixes`。
+        let before = LogsCapabilities {
+            suffixes: Vec::new(),
+            ..full_logs()
+        };
+        let mut source = source("FileGlob", "/data/logs/myproj", "none");
+        source.suffixes = vec!["log".to_string()];
+        assert_eq!(
+            missing_log_capabilities(&source, &before),
+            Some(vec!["suffixes:literal".to_string()])
+        );
+        assert_eq!(
+            missing_log_capabilities(&source, &full_logs()),
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -1636,6 +1840,7 @@ mod tests {
                         target: "15s".to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
                         filters: ContainerFilters::default(),
                         drop_if_contains: Vec::new(),
                     }],
@@ -1651,6 +1856,7 @@ mod tests {
                             target: "sqlite-snapshot(TCC.db)".to_string(),
                             multiline: "none".to_string(),
                             exclude_globs: Vec::new(),
+                            suffixes: Vec::new(),
                             filters: ContainerFilters::default(),
                             drop_if_contains: Vec::new(),
                         },
@@ -1661,6 +1867,7 @@ mod tests {
                             // 多行格式是这条日志的固有属性，跟着来源走。
                             multiline: "indented".to_string(),
                             exclude_globs: Vec::new(),
+                            suffixes: Vec::new(),
                             filters: ContainerFilters::default(),
                             drop_if_contains: Vec::new(),
                         },
@@ -1701,6 +1908,7 @@ mod tests {
                 target: "/var/log/containers/*.log".to_string(),
                 multiline: "none".to_string(),
                 exclude_globs: vec!["/var/log/containers/*_kube-system_*.log".to_string()],
+                suffixes: Vec::new(),
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
@@ -1722,6 +1930,7 @@ mod tests {
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: ContainerFilters::default(),
             drop_if_contains: Vec::new(),
         };
@@ -1752,6 +1961,7 @@ mod tests {
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: ContainerFilters::default(),
             drop_if_contains: Vec::new(),
         };
@@ -1792,6 +2002,7 @@ mod tests {
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: ContainerFilters {
                 namespace_in: Vec::new(),
                 pod_not_in: Vec::new(),
@@ -1954,6 +2165,7 @@ mod tests {
                 target: target.to_string(),
                 multiline: "none".to_string(),
                 exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
@@ -2274,6 +2486,7 @@ mod tests {
                 target: AUTO_TARGET.to_string(),
                 multiline: "none".to_string(),
                 exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
