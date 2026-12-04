@@ -33,6 +33,7 @@ consumer.
 | `fact_summary`      | Fact content canonicalization and its idempotency digest. |
 | `gateway`           | Gateway-facing request / response objects.           |
 | `ingest`            | Telemetry ingestion contracts.                       |
+| `key_service`       | Key-service extraction from discovery snapshots (shared by gateway and atlas). |
 | `local_work`        | Agent-reported local work view (`state/work.json` subset). |
 | `telemetry_record`  | Normalized telemetry records.                        |
 | `work`              | Work grants (standing / one-shot), specs, and results. |

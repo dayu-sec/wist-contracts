@@ -3,6 +3,39 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.1] - 2026-12-04
+
+### 新增（关键服务判定 `key_service`）
+
+- **`key_service::extract(host_id, &DiscoverySnapshot) -> Vec<KeyService>`**：从发现快照里
+  提取「值得采集的服务实例」，按稳定键去重。网关用它决定开哪几面采集，atlas 用它画服务拓扑 ——
+  **两侧共用这一份判据**（与 `fact_summary` 同一条纪律）。
+- **稳定键** `host_id::service_type::locator`：locator 取稳定监听端口（< 32768、非回环优先）、
+  镜像 repo 或 unit/bundle 名。容器 ID / PID / 容器 IP / revision **不进 key**：
+  容器滚动重建时它们会变，但服务没变。
+- **身份优先级**：镜像 repo（`source = image_tag`）> 包名 > 可执行名。
+  `argv0` 锚点是完整路径，**不**参与类型匹配（避免 `/opt/postgres-backup/runner` 被误判）。
+- **闭集 `service_type`**：postgres / mysql / mongodb / redis / kafka / rabbitmq / nats /
+  pulsar / rocketmq / clickhouse / doris / oracle / memcached / nginx / httpd / caddy /
+  haproxy / traefik / envoy / varnish。规则与 agentd 的治理分类同源。
+- **排除**：`roles` 含 `agent` 的平台自身组件；认不出来路的业务进程不产生关键服务
+  （避免每次换个名字猜一遍，交给人工标记）。
+- **运行时形状闸**：非镜像身份（包名 / 可执行名 / unit 名）需要至少一个监听，
+  或 `systemd_unit` / `container` / `app_bundle` 锚点。否则 `redis-cli` / `psql` /
+  `mysql` 这类**客户端与工具**会仅凭名字被当成服务。镜像身份豁免（镜像本身是服务定义）。
+- **确定性与兼容**：同一个 key 去重时优先「镜像身份 > 端点数 > 有版本」，同分用身份值
+  字典序 tie-break；`extract` 输出按 key 升序。`version` / `endpoints` / `container_id` /
+  `evidence` / `last_seen` 带 `serde(default)`，旧状态文件（`agents.json` / `registry.json`）
+  在新版新增字段后仍可反序列化。
+- `KeyService` 带 `evidence`（判定证据链）与 `last_seen`，供人工复核与页面展示。
+
+### 兼容性
+
+- 纯新增模块，不改既有类型；`0.17.x` 的使用方升级无行为变化，也不需要连带发版。
+- 按 `0.17.x` 补丁版发：与 `0.16.1`（容器指标来源）同一处理方式 —— 新增面不破旧使用方，
+  就能让已经被 `^0.17` 钉住的 api / metrics / validate / control / shared 直接受益，
+  不必跑一遍连锁发版。
+
 ## [0.17.0] - 2026-11-30
 
 ### 新增（自定义采集目录：`ApplicationLog` 面 + 文件名后缀筛选）
