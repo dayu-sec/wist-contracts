@@ -3,6 +3,19 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.2] - 2026-12-04
+
+### 修复（没有宿主发布端口的容器塔成一条）
+
+- **定位符加一档「容器名」**：`locator = 端口 | 容器名 | unit/bundle | 镜像 repo`。
+  容器只在容器内网监听（`-p 5432` 没发布到宿主）时，`endpoints` 为空，之前只能拿镜像 repo
+  当定位符 —— 同镜像的多个副本会塔成同一条 key。现在用部署者命名的容器名
+  （`docker compose` 服务名，重建不变）区分。
+- 名字从 `snapshot.resources` 的 `container.name` 取，**不往 `GovernedSoftware` 加字段**：
+  DSNAP 是 `deny_unknown_fields`，加字段会让旧读取方整帧拒收。
+- 有宿主端口时**仍按端口**定位（现场 key 不变）。
+- `evidence` 多一行 `container=<name>`，方便从页面反查是哪个容器。
+
 ## [0.17.1] - 2026-12-04
 
 ### 新增（关键服务判定 `key_service`）

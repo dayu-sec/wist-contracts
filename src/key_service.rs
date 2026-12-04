@@ -15,20 +15,22 @@
 //!
 //! ```text
 //! key = host_id :: service_type :: 稳定定位符
-//! 稳定定位符 = 稳定监听端口 | systemd unit | 镜像 repo
+//! 稳定定位符 = 稳定监听端口 | 容器名 | systemd unit | 镜像 repo
 //! ```
 //!
 //! **禁止进 key**：容器 ID、PID、容器 IP、快照 revision。容器滚动重建时这些都会变，
-//! 但服务没变；用它们做键会让「一次重建 = 一次停采 + 一次重新授权」。
+//! 但服务没变；用它们做键会让「一次重建 = 一次停采 + 一次重新授权」。容器名（部署者
+//! 命名的 `docker compose` 服务名）在重建后不变，所以可以用。
 //!
 //! ## 已知取舍
 //!
-//! - 同机同类型、且都没有监听端口、又跑同一个镜像的多个副本会合并成一条
-//!   （定位符相同）。这是稳定键的代价；有端口时按端口区分。
+//! - 没有宿主发布端口的容器用**容器名**做定位符（名字在同一次快照的资源里，见
+//!   [`container_names`]）；名字也拿不到时才退回镜像 repo，此时同镜像的多个副本会
+//!   合并成一条。
 //! - 识别不出来路的业务 jar（`java -jar business.jar`）**不**产生关键服务：
 //!   这类要人工标记，而不是让网关每次换个名字猜一遍。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -137,9 +139,17 @@ pub struct KeyService {
 /// `host_id` 由调用方从**自己的注册表**给出（网关用 agent 注册表，atlas 用自己的主机表）——
 /// 不从快照里猜，否则 agent 重装换了实例 ID 就会变成一台新机器。
 pub fn extract(host_id: &str, snapshot: &DiscoverySnapshot) -> Vec<KeyService> {
+    let container_names = container_names(snapshot);
     let mut services: BTreeMap<String, KeyService> = BTreeMap::new();
     for software in &snapshot.governed_software {
-        let Some(service) = key_service_of(host_id, software, &snapshot.generated_at) else {
+        let container_name = if software.anchor_kind == "container" {
+            container_names.get(software.anchor_value.trim()).copied()
+        } else {
+            None
+        };
+        let Some(service) =
+            key_service_of(host_id, software, &snapshot.generated_at, container_name)
+        else {
             continue;
         };
         match services.get(&service.key) {
@@ -152,10 +162,28 @@ pub fn extract(host_id: &str, snapshot: &DiscoverySnapshot) -> Vec<KeyService> {
     services.into_values().collect()
 }
 
+/// 容器 ID → 容器名（部署者命名）。
+///
+/// 名字从**同一次快照的资源**里取，不往 `GovernedSoftware` 加字段：DSNAP 是
+/// `deny_unknown_fields` 的，加字段会让旧读取方把整帧拒收；而资源本来就在快照里。
+fn container_names(snapshot: &DiscoverySnapshot) -> HashMap<&str, &str> {
+    snapshot
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == "container")
+        .filter_map(|resource| {
+            let id = resource.attributes.get("container.id")?.trim();
+            let name = resource.attributes.get("container.name")?.trim();
+            (!id.is_empty() && !name.is_empty()).then_some((id, name))
+        })
+        .collect()
+}
+
 fn key_service_of(
     host_id: &str,
     software: &GovernedSoftware,
     generated_at: &str,
+    container_name: Option<&str>,
 ) -> Option<KeyService> {
     // 平台自身组件（agentd / wparse / 各类 exporter）不进关键服务：
     // 它们是采集链路的一部分，给自己授权采集只会形成回环。
@@ -167,7 +195,7 @@ fn key_service_of(
     let (service_type, identity) =
         resolve_identity(software, has_service_shape(software, !endpoints.is_empty()))?;
     let container_id = (software.anchor_kind == "container").then(|| software.anchor_value.clone());
-    let locator = locator_of(software, &identity, &endpoints);
+    let locator = locator_of(software, &identity, &endpoints, container_name);
     let key = format!("{host_id}::{service_type}::{locator}");
 
     let mut evidence = Vec::new();
@@ -179,6 +207,12 @@ fn key_service_of(
             "anchor={}:{}",
             software.anchor_kind, software.anchor_value
         ));
+    }
+    if let Some(name) = container_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        evidence.push(format!("container={name}"));
     }
     evidence.push(format!("identity={}:{}", identity.kind, identity.value));
     if !software.roles.is_empty() {
@@ -320,16 +354,26 @@ fn classify(name: &str) -> Option<String> {
         .map(|(_, service_type)| service_type.to_string())
 }
 
-/// 稳定定位符：优先稳定监听端口，其次镜像 repo，最后部署命名（unit / bundle）。
+/// 稳定定位符：优先稳定监听端口，其次容器名，最后镜像 repo / 部署命名。
+///
+/// 容器名只给「没有宿主发布端口」的容器用：有端口时端口才是不随重建变化、
+/// 也不随 compose 改名变化的那一个，且现场已经按端口落了 key。
 ///
 /// 端口必须**先**归一化排序再取，否则同一份快照换一种枚举顺序就会换 key。
 fn locator_of(
     software: &GovernedSoftware,
     identity: &KeyServiceIdentity,
     endpoints: &[KeyServiceEndpoint],
+    container_name: Option<&str>,
 ) -> String {
     if let Some(port) = preferred_port(endpoints) {
         return port.to_string();
+    }
+    if let Some(name) = container_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return name.to_string();
     }
     if identity.kind == identity_kind::IMAGE {
         return identity.value.clone();
@@ -432,7 +476,7 @@ fn is_richer(candidate: &KeyService, existing: &KeyService) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{GovernedSoftware, SoftwareListener};
+    use crate::discovery::{DiscoveredResource, GovernedSoftware, SoftwareListener};
 
     fn software(anchor_kind: &str, anchor_value: &str) -> GovernedSoftware {
         GovernedSoftware {
@@ -460,6 +504,33 @@ mod tests {
         let mut snapshot =
             DiscoverySnapshot::new("snap-1".to_string(), 7, "2026-12-04T10:00:00Z".to_string());
         snapshot.governed_software = rows;
+        snapshot
+    }
+
+    fn container_resource(id: &str, name: &str) -> DiscoveredResource {
+        DiscoveredResource {
+            resource_id: format!("container:{id}"),
+            kind: "container".to_string(),
+            origin_idx: 0,
+            attributes: [
+                ("container.id".to_string(), id.to_string()),
+                ("container.name".to_string(), name.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            discovered_at: "2026-12-04T10:00:00Z".to_string(),
+            last_seen_at: "2026-12-04T10:00:00Z".to_string(),
+            health: "healthy".to_string(),
+            source: "container".to_string(),
+        }
+    }
+
+    fn snapshot_with_containers(
+        rows: Vec<GovernedSoftware>,
+        containers: Vec<DiscoveredResource>,
+    ) -> DiscoverySnapshot {
+        let mut snapshot = snapshot_of(rows);
+        snapshot.resources = containers;
         snapshot
     }
 
@@ -618,6 +689,7 @@ mod tests {
 
     #[test]
     fn container_without_listeners_uses_image_repo_as_locator() {
+        // 拿不到容器名时的回退（快照里没有对应的 container 资源）。
         let mut row = software("container", "c1");
         row.package_name = "rabbitmq".to_string();
         row.source = "image_tag".to_string();
@@ -625,6 +697,86 @@ mod tests {
         let services = extract("host-1", &snapshot_of(vec![row]));
         assert_eq!(services[0].key, "host-1::rabbitmq::rabbitmq");
         assert!(services[0].endpoints.is_empty());
+    }
+
+    #[test]
+    fn container_without_host_ports_uses_its_deployed_name_as_locator() {
+        // 内部资源：只在容器内网监听，宿主没有发布端口——用部署者写的容器名当定位符。
+        let mut row = software("container", "c1");
+        row.package_name = "postgres".to_string();
+        row.source = "image_tag".to_string();
+        row.roles = vec!["middleware".to_string()];
+
+        let snapshot = snapshot_with_containers(
+            vec![row],
+            vec![container_resource("c1", "wist-field-stack-cost-pg")],
+        );
+        let services = extract("host-1", &snapshot);
+        assert_eq!(services.len(), 1);
+        assert_eq!(
+            services[0].key,
+            "host-1::postgres::wist-field-stack-cost-pg"
+        );
+        assert!(services[0].endpoints.is_empty(), "内部资源没有宿主端点");
+        assert!(
+            services[0]
+                .evidence
+                .iter()
+                .any(|line| line == "container=wist-field-stack-cost-pg")
+        );
+    }
+
+    #[test]
+    fn same_image_without_ports_stays_separate_per_container() {
+        // 同镜像多副本：没有端口时靠容器名区分，不能塔成一条。
+        let mut first = software("container", "c1");
+        first.package_name = "postgres".to_string();
+        first.source = "image_tag".to_string();
+        let mut second = software("container", "c2");
+        second.package_name = "postgres".to_string();
+        second.source = "image_tag".to_string();
+
+        let snapshot = snapshot_with_containers(
+            vec![first, second],
+            vec![
+                container_resource("c1", "wist-field-stack-pg-DEV-X4"),
+                container_resource("c2", "wist-field-stack-pg-DEV-X4-atlas"),
+            ],
+        );
+        let services = extract("host-1", &snapshot);
+        assert_eq!(services.len(), 2);
+        let keys: Vec<&str> = services
+            .iter()
+            .map(|service| service.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "host-1::postgres::wist-field-stack-pg-DEV-X4",
+                "host-1::postgres::wist-field-stack-pg-DEV-X4-atlas",
+            ]
+        );
+    }
+
+    #[test]
+    fn published_container_keeps_the_port_as_locator() {
+        // 有发布端口时容器名不抢定位符：现场 key 已经按端口落了。
+        let mut row = software("container", "c1");
+        row.package_name = "postgres".to_string();
+        row.source = "image_tag".to_string();
+        row.listeners = vec![listener("127.0.0.1", 55439)];
+
+        let snapshot =
+            snapshot_with_containers(vec![row], vec![container_resource("c1", "warp-hub-dev-pg")]);
+        let services = extract("host-1", &snapshot);
+        assert_eq!(services[0].key, "host-1::postgres::55439");
+        assert!(
+            services[0]
+                .evidence
+                .iter()
+                .any(|line| line == "container=warp-hub-dev-pg"),
+            "evidence 仍要能看出是哪个容器"
+        );
     }
 
     #[test]
@@ -812,11 +964,13 @@ mod tests {
         row.package_name = "postgresql-16".to_string();
         row.version = "   ".to_string();
         row.listeners = vec![listener("0.0.0.0", 5432)];
-        let service = key_service_of("host-1", &row, "2026-12-04T00:00:00Z").expect("service");
+        let service =
+            key_service_of("host-1", &row, "2026-12-04T00:00:00Z", None).expect("service");
         assert_eq!(service.version, None);
 
         row.version = " 16.4 ".to_string();
-        let service = key_service_of("host-1", &row, "2026-12-04T00:00:00Z").expect("service");
+        let service =
+            key_service_of("host-1", &row, "2026-12-04T00:00:00Z", None).expect("service");
         assert_eq!(service.version.as_deref(), Some("16.4"));
     }
 
@@ -825,14 +979,14 @@ mod tests {
         let mut unit = software("systemd_unit", "redis.service");
         unit.package_name = "redis".to_string();
         unit.listeners = vec![listener("0.0.0.0", 6379)];
-        let service = key_service_of("host-1", &unit, "t").expect("service");
+        let service = key_service_of("host-1", &unit, "t", None).expect("service");
         assert_eq!(service.container_id, None);
 
         let mut container = software("container", "abc123");
         container.package_name = "redis".to_string();
         container.source = "image_tag".to_string();
         container.listeners = vec![listener("0.0.0.0", 6379)];
-        let service = key_service_of("host-1", &container, "t").expect("service");
+        let service = key_service_of("host-1", &container, "t", None).expect("service");
         assert_eq!(service.container_id.as_deref(), Some("abc123"));
     }
 
