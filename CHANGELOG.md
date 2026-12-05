@@ -3,6 +3,17 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.3] - 2026-12-06
+
+### 新增（采集结果落到具体实例）
+
+- **`AgentLocalCollection.targets[]`**：agentd 上报采集结果时，除面级结论外再带上**每个采集目标**的
+  成败 —— `target_ref`（`postgres:127.0.0.1:55432` / `postgres:container-<name>`）、`resource_ref`、
+  `status`、`last_error`。管理面据此把「采集中 / 采集失败（原因）」显示到**具体实例**上，
+  不再只能看到「这个采集面有几个目标失败」。
+- **向后兼容**：字段缺省为空且空时不序列化 —— 旧 agentd 不发、旧网关读到旧报文都不受影响；
+  新增结构体是 `deny_unknown_fields`，避免拼错字段名被静默忽略。
+
 ## [0.17.2] - 2026-12-04
 
 ### 修复（没有宿主发布端口的容器塔成一条）

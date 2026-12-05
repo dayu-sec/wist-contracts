@@ -58,6 +58,29 @@ pub struct AgentLocalCollection {
     /// 兼容字段：旧版人看说明。新模型用 [`reasons`](Self::reasons)。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// 指标类采集的**逐目标结果**；日志类为空。
+    ///
+    /// 与 `result` / `reasons` 的分工：那两项是按**采集面**聚合的，回答不了
+    /// 「这台实例到底采没采上」。网关按 `target_ref` 把结果 join 回关键服务实例。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<AgentLocalCollectionTarget>,
+}
+
+/// 单个采集目标的采集结果（指标类采集才有）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Protocol")]
+#[serde(deny_unknown_fields)]
+pub struct AgentLocalCollectionTarget {
+    /// 采集器眼里的目标身份：`postgres:127.0.0.1:55432` / `postgres:container-<id>`。
+    pub target_ref: String,
+    /// 资源引用（与目标视图一致）；旧采集器可能为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource_ref: String,
+    /// `succeeded` | `failed` | `pending`（采集器原样给的）。
+    pub status: String,
+    /// 失败原因；只有失败时通常才有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// 一条采集原因：不参与状态判定，只回答「为什么」。
@@ -271,6 +294,7 @@ mod tests {
                     observed_at: "2026-09-27T00:00:00Z".to_string(),
                     status: collection_status::OK.to_string(),
                     detail: String::new(),
+                    targets: Vec::new(),
                 }),
             }],
             one_shot: vec![AgentLocalOneShotWork {
@@ -327,6 +351,12 @@ mod tests {
             observed_at: "2026-09-27T00:00:00Z".to_string(),
             status: collection_status::DEGRADED.to_string(),
             detail: "1/2 个采集任务失败：/var/log/app.log 不存在".to_string(),
+            targets: vec![AgentLocalCollectionTarget {
+                target_ref: "postgres:127.0.0.1:55432".to_string(),
+                resource_ref: "postgres:127.0.0.1:55432".to_string(),
+                status: "failed".to_string(),
+                last_error: Some("connection refused".to_string()),
+            }],
         };
         let json = serde_json::to_string(&collection).expect("encode");
         let back: AgentLocalCollection = serde_json::from_str(&json).expect("decode");
@@ -346,6 +376,7 @@ mod tests {
         assert_eq!(collection.prerequisites, "");
         assert_eq!(collection.result, "");
         assert!(collection.reasons.is_empty());
+        assert!(collection.targets.is_empty());
 
         // status 是**开放字符串**：未来新增取值不能让旧网关整份报文解码失败。
         let json = r#"{"status":"future_state","observed_at":"t"}"#;
