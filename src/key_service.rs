@@ -25,8 +25,10 @@
 //! ## 已知取舍
 //!
 //! - 没有宿主发布端口的容器用**容器名**做定位符（名字在同一次快照的资源里，见
-//!   [`container_names`]）；名字也拿不到时才退回镜像 repo，此时同镜像的多个副本会
+//!   `container_facts`）；名字也拿不到时才退回镜像 repo，此时同镜像的多个副本会
 //!   合并成一条。
+//! - 容器锚点还会写入证据 `k8s=<namespace>/<pod>`（快照里有归属时）：网关据此把凭据身份
+//!   算成 `pod-<namespace>-<pod>` —— 与 agentd 自探同一份实现，不然「已授权」会永远未采。
 //! - 识别不出来路的业务 jar（`java -jar business.jar`）**不**产生关键服务：
 //!   这类要人工标记，而不是让网关每次换个名字猜一遍。
 
@@ -139,16 +141,15 @@ pub struct KeyService {
 /// `host_id` 由调用方从**自己的注册表**给出（网关用 agent 注册表，atlas 用自己的主机表）——
 /// 不从快照里猜，否则 agent 重装换了实例 ID 就会变成一台新机器。
 pub fn extract(host_id: &str, snapshot: &DiscoverySnapshot) -> Vec<KeyService> {
-    let container_names = container_names(snapshot);
+    let containers = container_facts(snapshot);
     let mut services: BTreeMap<String, KeyService> = BTreeMap::new();
     for software in &snapshot.governed_software {
-        let container_name = if software.anchor_kind == "container" {
-            container_names.get(software.anchor_value.trim()).copied()
+        let container = if software.anchor_kind == "container" {
+            containers.get(software.anchor_value.trim()).copied()
         } else {
             None
         };
-        let Some(service) =
-            key_service_of(host_id, software, &snapshot.generated_at, container_name)
+        let Some(service) = key_service_of(host_id, software, &snapshot.generated_at, container)
         else {
             continue;
         };
@@ -162,19 +163,45 @@ pub fn extract(host_id: &str, snapshot: &DiscoverySnapshot) -> Vec<KeyService> {
     services.into_values().collect()
 }
 
-/// 容器 ID → 容器名（部署者命名）。
+/// 容器 ID → 部署命名与 k8s 归属。
 ///
-/// 名字从**同一次快照的资源**里取，不往 `GovernedSoftware` 加字段：DSNAP 是
+/// 名字与 pod 归属从**同一次快照的资源**里取，不往 `GovernedSoftware` 加字段：DSNAP 是
 /// `deny_unknown_fields` 的，加字段会让旧读取方把整帧拒收；而资源本来就在快照里。
-fn container_names(snapshot: &DiscoverySnapshot) -> HashMap<&str, &str> {
+///
+/// 为什么要带 k8s：agentd 给 pod 里的库算的凭据身份是 `pod-<namespace>-<pod>`，
+/// 网关只看容器名会算成 `container-<name>` —— 两边对不上，表现就是「已打通但永远未采」。
+#[derive(Debug, Clone, Copy, Default)]
+struct ContainerFacts<'a> {
+    name: Option<&'a str>,
+    k8s_namespace: Option<&'a str>,
+    k8s_pod: Option<&'a str>,
+}
+
+fn container_facts(snapshot: &DiscoverySnapshot) -> HashMap<&str, ContainerFacts<'_>> {
     snapshot
         .resources
         .iter()
         .filter(|resource| resource.kind == "container")
         .filter_map(|resource| {
-            let id = resource.attributes.get("container.id")?.trim();
-            let name = resource.attributes.get("container.name")?.trim();
-            (!id.is_empty() && !name.is_empty()).then_some((id, name))
+            let attrs = &resource.attributes;
+            let id = attrs.get("container.id")?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let take = |key: &str| {
+                attrs
+                    .get(key)
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+            };
+            Some((
+                id,
+                ContainerFacts {
+                    name: take("container.name"),
+                    k8s_namespace: take("k8s.namespace.name"),
+                    k8s_pod: take("k8s.pod.name"),
+                },
+            ))
         })
         .collect()
 }
@@ -183,7 +210,7 @@ fn key_service_of(
     host_id: &str,
     software: &GovernedSoftware,
     generated_at: &str,
-    container_name: Option<&str>,
+    container: Option<ContainerFacts<'_>>,
 ) -> Option<KeyService> {
     // 平台自身组件（agentd / wparse / 各类 exporter）不进关键服务：
     // 它们是采集链路的一部分，给自己授权采集只会形成回环。
@@ -195,7 +222,12 @@ fn key_service_of(
     let (service_type, identity) =
         resolve_identity(software, has_service_shape(software, !endpoints.is_empty()))?;
     let container_id = (software.anchor_kind == "container").then(|| software.anchor_value.clone());
-    let locator = locator_of(software, &identity, &endpoints, container_name);
+    let locator = locator_of(
+        software,
+        &identity,
+        &endpoints,
+        container.and_then(|facts| facts.name),
+    );
     let key = format!("{host_id}::{service_type}::{locator}");
 
     let mut evidence = Vec::new();
@@ -208,11 +240,15 @@ fn key_service_of(
             software.anchor_kind, software.anchor_value
         ));
     }
-    if let Some(name) = container_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
+    if let Some(name) = container.and_then(|facts| facts.name) {
         evidence.push(format!("container={name}"));
+    }
+    // pod 归属：网关据此把凭据身份算成 `pod-<ns>-<pod>`（与 agentd 同一口径）。
+    // 缺任一项就不写：半截信息只会让人以为「有归属」。
+    if let Some(pod) = container.and_then(|facts| facts.k8s_pod)
+        && let Some(namespace) = container.and_then(|facts| facts.k8s_namespace)
+    {
+        evidence.push(format!("k8s={namespace}/{pod}"));
     }
     evidence.push(format!("identity={}:{}", identity.kind, identity.value));
     if !software.roles.is_empty() {
@@ -534,6 +570,27 @@ mod tests {
         snapshot
     }
 
+    /// k8s 容器：带上 pod 归属的容器资源。
+    fn k8s_container_resource(
+        id: &str,
+        name: &str,
+        namespace: Option<&str>,
+        pod: Option<&str>,
+    ) -> DiscoveredResource {
+        let mut resource = container_resource(id, name);
+        if let Some(namespace) = namespace {
+            resource
+                .attributes
+                .insert("k8s.namespace.name".to_string(), namespace.to_string());
+        }
+        if let Some(pod) = pod {
+            resource
+                .attributes
+                .insert("k8s.pod.name".to_string(), pod.to_string());
+        }
+        resource
+    }
+
     #[test]
     fn container_postgres_is_recognised_by_image() {
         let mut row = software("container", "abc123");
@@ -777,6 +834,70 @@ mod tests {
                 .any(|line| line == "container=warp-hub-dev-pg"),
             "evidence 仍要能看出是哪个容器"
         );
+    }
+
+    #[test]
+    fn a_k8s_container_records_its_pod_belonging() {
+        // agentd 给 pod 里的库算的凭据身份是 `pod-<ns>-<pod>`；网关只能从 evidence 得知
+        // pod 归属，否则会算成 `container-<name>`，两边永远对不上。
+        let mut row = software("container", "c1");
+        row.package_name = "mysql".to_string();
+        row.source = "image_tag".to_string();
+        row.listeners = vec![listener("127.0.0.1", 3306)];
+
+        let snapshot = snapshot_with_containers(
+            vec![row],
+            vec![k8s_container_resource(
+                "c1",
+                "mysql",
+                Some("prod"),
+                Some("mysql-0"),
+            )],
+        );
+        let services = extract("host-1", &snapshot);
+
+        assert_eq!(services.len(), 1);
+        // 有发布端口时定位符不变（现场 key 不因加 evidence 而迁移）。
+        assert_eq!(services[0].key, "host-1::mysql::3306");
+        assert!(
+            services[0]
+                .evidence
+                .iter()
+                .any(|line| line == "k8s=prod/mysql-0"),
+            "pod 归属必须进证据链：{:?}",
+            services[0].evidence
+        );
+        assert!(
+            services[0]
+                .evidence
+                .iter()
+                .any(|line| line == "container=mysql")
+        );
+    }
+
+    #[test]
+    fn a_half_k8s_resource_does_not_claim_a_pod() {
+        // 只有 pod 名 / 只有 namespace：都不算归属（半截信息比没有更坏）。
+        for (namespace, pod) in [(None, Some("mysql-0")), (Some("prod"), None)] {
+            let mut row = software("container", "c1");
+            row.package_name = "mysql".to_string();
+            row.source = "image_tag".to_string();
+            row.listeners = vec![listener("127.0.0.1", 3306)];
+
+            let snapshot = snapshot_with_containers(
+                vec![row],
+                vec![k8s_container_resource("c1", "mysql", namespace, pod)],
+            );
+            let services = extract("host-1", &snapshot);
+            assert!(
+                services[0]
+                    .evidence
+                    .iter()
+                    .all(|line| !line.starts_with("k8s=")),
+                "缺 namespace 或 pod 时不能写 k8s= 行：{:?}",
+                services[0].evidence
+            );
+        }
     }
 
     #[test]

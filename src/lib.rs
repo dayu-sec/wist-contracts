@@ -5,6 +5,7 @@ pub mod action_result;
 pub mod agent_state;
 pub mod agent_uplink;
 pub mod capability_report;
+pub mod credential;
 pub mod discovery;
 pub mod discovery_policy;
 pub mod enrollment;

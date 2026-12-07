@@ -3,6 +3,28 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.4] - 2026-12-07
+
+### 新增（凭据身份的唯一一份推导）
+
+- **`credential` 模块**：`CredentialIdentity` / `CredentialSource` / `resolve_credential_key`，
+  按 **k8s pod → 容器名 → 容器 ID（降级）→ 宿主端口** 推 `secrets/<engine>/<key>/` 目录名；
+  什么都推不出来时返回 `None`（调用方跳过，**不**编 `addr-<ip>-<port>`）。
+  背景：网关（审批计划 / 观测 join）与 agentd（自探读密码文件 / 投放匹配）各自抄过一份规则，
+  漂移一次就是「已开通但读不到密码文件」+「采集中却永远未采」，两边都不报错。
+- **容器名与「容器探针开没开」解耦**：名字拿不到时先按容器 ID 读运行时元数据，仍拿不到才退
+  容器 ID；降级会在 agentd 侧打 `DbCredentialIdentityDegraded`（容器重建会换 ID，需重新投放）。
+- **安全化逐层进行**：名字安全化后为空（纯标点）的那一层不算数，继续下一层 —— 否则多个
+  容器会塌进同一个 `container` 目录。
+- **关键服务证据新增 `k8s=<namespace>/<pod>`**：容器锚点若在同一次快照里有 pod 归属就写入
+  （缺任一项不写）。网关据此把凭据身份算成 `pod-<ns>-<pod>`，与 agentd 自探同一口径；
+  之前 k8s 上两边永远对不上。
+
+### 兼容性
+
+- 纯追加：新模块 + `evidence` 多一行字符串，**没有**任何报文结构 / 字段变化；
+  旧读取方读到旧/新报文都不受影响。
+
 ## [0.17.3] - 2026-12-06
 
 ### 新增（采集结果落到具体实例）
