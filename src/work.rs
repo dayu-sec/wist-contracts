@@ -341,10 +341,26 @@ pub enum CollectionSourceKind {
     /// 载体是 tc + eBPF；换载体（XDP / pod veth / conntrack）应新增 kind，不复用本值 ——
     /// 不同载体的覆盖与计数口径不同，混在一个 kind 里会让数据无法解释。
     HostFlow,
+    /// 网卡全流量：指定 netdev 上**不做地址范围过滤**的 TCP/UDP/ICMP 五元组窗口聚合。
+    ///
+    /// 为什么单开 kind 而不是给 [`Self::HostFlow`] 加 scope 取值 —— 就是上面那条纪律本身：
+    /// - **口径不同**：`HostFlow` 的定义是「只留一端是公网」，混采后同一个 kind 下的
+    ///   `bytes` 不可加，「对外流量」这个指标失去含义；
+    /// - **授权不同**：全流量能看到内网东西向的元数据，必须能单独给、单独撤、单独审计；
+    /// - **状态不同**：采集状态按 family 折叠，混在一起就分不出「公网面正常、全流量面 qdisc 冲突」；
+    /// - **资源不同**：聚合表 LRU 是整表淘汰，混用会让高频面挤掉公网面的桶。
+    ///
+    /// 与 `HostFlow` 的关键差别在 `target`：这里**必须**写明网卡（`iface:<name>`），
+    /// 不接受 `auto` —— 观测哪张卡是下发方的意图，不是本机的启发式。
+    /// 语法与校验见 [`parse_interface_flow_target`]。
+    ///
+    /// 记录形状与 `HostFlow` 当前完全相同，但版本闸门不同（`wist.nic_flow/v1`），
+    /// 见 [`crate::nic_flow`]。
+    InterfaceFlow,
 }
 
 impl CollectionSourceKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::FileGlob,
         Self::Exporter,
         Self::UnifiedLogPredicate,
@@ -356,6 +372,7 @@ impl CollectionSourceKind {
         Self::KeyProcessMetrics,
         Self::ContainerMetrics,
         Self::HostFlow,
+        Self::InterfaceFlow,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -371,6 +388,7 @@ impl CollectionSourceKind {
             Self::KeyProcessMetrics => "KeyProcessMetrics",
             Self::ContainerMetrics => "ContainerMetrics",
             Self::HostFlow => "HostFlow",
+            Self::InterfaceFlow => "InterfaceFlow",
         }
     }
 
@@ -412,6 +430,7 @@ impl CollectionSourceKind {
     ///
     /// - 自探域（Kafka / MySQL / PG / Doris / 容器）与 `HostFlow`：`target` 只能空或 `auto`；
     /// - 关键进程指标：`target` 是签名列表，**必须能解析**（未知前缀 / 空值 / 值里带空白一律拒）；
+    /// - 网卡全流量：`target` 是 `iface:<name>`，**必须能解析**（不接受空，也不接受 `auto`）；
     /// - 其余 kind 不看（文件路径等由 [`is_executable_source`] 判）。
     pub fn accepts_target(self, target: &str) -> bool {
         match self {
@@ -425,6 +444,7 @@ impl CollectionSourceKind {
                 target.is_empty() || target.eq_ignore_ascii_case(AUTO_TARGET)
             }
             Self::KeyProcessMetrics => parse_key_process_target(target).is_ok(),
+            Self::InterfaceFlow => parse_interface_flow_target(target).is_ok(),
             _ => true,
         }
     }
@@ -448,6 +468,100 @@ impl CollectionSourceKind {
             _ => None,
         }
     }
+}
+
+/// 网卡名的上限：`IFNAMSIZ - 1`（内核建不出更长的 netdev，这里就拒）。
+pub const IFNAME_MAX_LEN: usize = 15;
+
+/// [`CollectionSourceKind::InterfaceFlow`] 的 target 前缀。
+const IFACE_TARGET_PREFIX: &str = "iface:";
+
+/// [`parse_interface_flow_target`] 的失败原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceFlowTargetError {
+    Empty,
+    MissingPrefix,
+    EmptyValue,
+    /// 超过 `IFNAMSIZ - 1`。
+    TooLong,
+    /// 含内核不会用、而且会污染后续路径拼接的字符。
+    InvalidChar,
+    /// `iface:auto` 单列一条：它不是笔误，是选错了采集面。
+    AutoIsNotAName,
+    ValueContainsWhitespace,
+}
+
+impl InterfaceFlowTargetError {
+    /// 面向下发方的修复建议（网关转成 422 文案时直接用）。
+    pub const fn as_message(self) -> &'static str {
+        match self {
+            Self::Empty => "target is empty: InterfaceFlow needs `iface:<name>`",
+            Self::MissingPrefix => {
+                "target must be `iface:<name>` (for the auto-discovered NIC use HostFlow:auto)"
+            }
+            Self::EmptyValue => "`iface:` needs an interface name after the colon",
+            Self::TooLong => "interface name is longer than IFNAMSIZ-1 (15 bytes)",
+            Self::InvalidChar => {
+                "interface name may only contain ASCII alphanumerics, `_`, `-`, `.`, `@`"
+            }
+            Self::AutoIsNotAName => {
+                "`iface:auto` is not supported: the watched NIC is a platform decision here; \
+                 use HostFlow:auto if you meant the self-discovered NIC"
+            }
+            Self::ValueContainsWhitespace => "interface name must not contain whitespace",
+        }
+    }
+}
+
+/// 解析 [`CollectionSourceKind::InterfaceFlow`] 的 target：`iface:<name>`。
+///
+/// 宁可比内核严：宽一尺就是在替平台猜网卡，猜错了现场只有「没数据」。
+///
+/// - 前缀精确 `iface:`（大小写敏感），后跟 1..=15 字节的接口名；
+/// - 允许的字符集与内核 netdev 命名的实际用法对齐：`[A-Za-z0-9_.@-]`。
+///   这也顺手挡住了 `/`、空白与后续 `format!` 拼接里的路径拐弯；
+/// - **`iface:auto` 拒绝**：全流量面的观测对象必须由下发方指定，
+///   本机自选网卡请用 `HostFlow:auto`（那是另一个采集面）。
+///
+/// # Examples
+///
+/// ```
+/// use wist_contracts::work::parse_interface_flow_target;
+///
+/// assert_eq!(parse_interface_flow_target("iface:wt0").expect("parse"), "wt0");
+/// assert_eq!(parse_interface_flow_target("iface:eth0.100").expect("parse"), "eth0.100");
+///
+/// // `auto` 不是网卡名：它属于另一个采集面。
+/// assert!(parse_interface_flow_target("iface:auto").is_err());
+/// assert!(parse_interface_flow_target("wt0").is_err());
+/// ```
+pub fn parse_interface_flow_target(target: &str) -> Result<&str, InterfaceFlowTargetError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(InterfaceFlowTargetError::Empty);
+    }
+    let Some(name) = target.strip_prefix(IFACE_TARGET_PREFIX) else {
+        return Err(InterfaceFlowTargetError::MissingPrefix);
+    };
+    if name.is_empty() {
+        return Err(InterfaceFlowTargetError::EmptyValue);
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err(InterfaceFlowTargetError::ValueContainsWhitespace);
+    }
+    if name.eq_ignore_ascii_case(AUTO_TARGET) {
+        return Err(InterfaceFlowTargetError::AutoIsNotAName);
+    }
+    if name.len() > IFNAME_MAX_LEN {
+        return Err(InterfaceFlowTargetError::TooLong);
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@'))
+    {
+        return Err(InterfaceFlowTargetError::InvalidChar);
+    }
+    Ok(name)
 }
 
 /// 关键进程指标的匹配签名前缀（**展示用常量**）。
@@ -1180,6 +1294,9 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         // 主机流记录：网卡只能本机自探 —— `target` 只认 `auto`（与自探域同一个谓词，
         // 不在这里另写一份判定）。
         "HostFlow" => CollectionSourceKind::HostFlow.accepts_target(target),
+        // 网卡全流量：与 `HostFlow` 刚好相反 —— 网卡由下发方指定（`iface:<name>`）。
+        // 与 `HostFlow` 同一个先例：kind 与可执行性一起上线（采集器已接）。
+        "InterfaceFlow" => CollectionSourceKind::InterfaceFlow.accepts_target(target),
         _ => false,
     }
 }
@@ -1347,6 +1464,12 @@ mod tests {
         assert!(is_executable_source("HostFlow", ""));
         assert!(!is_executable_source("HostFlow", "eth0"));
         assert!(!is_executable_source("HostFlow", "host_flow:eth0"));
+        // 网卡全流量：与 `HostFlow` 刚好相反 —— 必须写明网卡，`auto` / 空 / 裸名字都不可执行。
+        assert!(is_executable_source("InterfaceFlow", "iface:wt0"));
+        assert!(is_executable_source("InterfaceFlow", "iface:eth0.100"));
+        assert!(!is_executable_source("InterfaceFlow", "auto"));
+        assert!(!is_executable_source("InterfaceFlow", ""));
+        assert!(!is_executable_source("InterfaceFlow", "wt0"));
     }
 
     #[test]
@@ -2268,6 +2391,108 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), domains.len(), "域重复：{domains:?}");
+    }
+
+    // ── 网卡全流量（`InterfaceFlow`）──
+
+    #[test]
+    fn interface_flow_target_parses_a_netdev_name() {
+        assert_eq!(parse_interface_flow_target("iface:wt0"), Ok("wt0"));
+        // 段两端空白忽略（与 `KeyProcessMetrics` 同口径）。
+        assert_eq!(parse_interface_flow_target("  iface:eth0\t"), Ok("eth0"));
+        // vlan 子接口、bond、带 `@` 的显示名都是真实存在的形态。
+        assert_eq!(
+            parse_interface_flow_target("iface:eth0.100"),
+            Ok("eth0.100")
+        );
+        assert_eq!(parse_interface_flow_target("iface:bond0"), Ok("bond0"));
+        assert_eq!(
+            parse_interface_flow_target("iface:eth0@if7"),
+            Ok("eth0@if7")
+        );
+        // 恰好 15 字节是上限。
+        assert_eq!(
+            parse_interface_flow_target("iface:abcdefghijklmno"),
+            Ok("abcdefghijklmno")
+        );
+    }
+
+    #[test]
+    fn interface_flow_target_rejects_what_we_cannot_honour() {
+        for (target, expected) in [
+            ("", InterfaceFlowTargetError::Empty),
+            ("   ", InterfaceFlowTargetError::Empty),
+            // 没前缀：接口名单独出现不算（以后加语法时不会误吃）。
+            ("wt0", InterfaceFlowTargetError::MissingPrefix),
+            ("eth:0", InterfaceFlowTargetError::MissingPrefix),
+            ("IFACE:wt0", InterfaceFlowTargetError::MissingPrefix),
+            ("iface:", InterfaceFlowTargetError::EmptyValue),
+            // `auto` 不是网卡名：它属于 `HostFlow` 那个面。
+            ("iface:auto", InterfaceFlowTargetError::AutoIsNotAName),
+            ("iface:AUTO", InterfaceFlowTargetError::AutoIsNotAName),
+            (
+                "iface:wt 0",
+                InterfaceFlowTargetError::ValueContainsWhitespace,
+            ),
+            // 16 字节超 IFNAMSIZ。
+            ("iface:abcdefghijklmnop", InterfaceFlowTargetError::TooLong),
+            // 路径拐弯 / 其它非法字符。
+            ("iface:eth0/../x", InterfaceFlowTargetError::InvalidChar),
+            ("iface:eth0;rm", InterfaceFlowTargetError::InvalidChar),
+        ] {
+            assert_eq!(
+                parse_interface_flow_target(target),
+                Err(expected),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// `InterfaceFlow` **不是** auto 型：空 target 也不行（与 `HostFlow` 刚好相反）。
+    ///
+    /// 这条是「两个流采集面不互相兼容 target」的唯一判据：
+    /// 把 `iface:wt0` 写给 `HostFlow`、或把 `auto` 写给 `InterfaceFlow`，都必须在契约层就拒掉。
+    #[test]
+    fn interface_flow_is_not_an_auto_target_kind() {
+        let kind = CollectionSourceKind::InterfaceFlow;
+        assert!(!kind.auto_target_only());
+        assert!(kind.accepts_target("iface:wt0"));
+        assert!(!kind.accepts_target("auto"));
+        assert!(!kind.accepts_target(" AUTO "));
+        assert!(!kind.accepts_target(""));
+        // 反向：`HostFlow` 不吃 `iface:<name>`。
+        let host = CollectionSourceKind::HostFlow;
+        assert!(!host.accepts_target("iface:wt0"));
+        assert!(host.accepts_target("auto"));
+    }
+
+    /// 它不声明指标域：记录是事件，指标（`host.net.interface_*`）走另一条链。
+    #[test]
+    fn interface_flow_declares_no_metric_domain() {
+        assert_eq!(CollectionSourceKind::InterfaceFlow.metric_domain(), None);
+    }
+
+    #[test]
+    fn interface_flow_error_messages_say_what_to_fix() {
+        for err in [
+            InterfaceFlowTargetError::Empty,
+            InterfaceFlowTargetError::MissingPrefix,
+            InterfaceFlowTargetError::EmptyValue,
+            InterfaceFlowTargetError::TooLong,
+            InterfaceFlowTargetError::InvalidChar,
+            InterfaceFlowTargetError::AutoIsNotAName,
+            InterfaceFlowTargetError::ValueContainsWhitespace,
+        ] {
+            let text = err.as_message();
+            assert!(!text.is_empty(), "{err:?}");
+            assert!(!text.ends_with('.'), "文案不带句号（网关统一拼接）：{text}");
+        }
+        // `iface:auto` 的文案必须指路到另一个面，否则现场只会认为“写错了名字”。
+        assert!(
+            InterfaceFlowTargetError::AutoIsNotAName
+                .as_message()
+                .contains("HostFlow:auto")
+        );
     }
 
     // ── 关键进程指标的签名列表 ──

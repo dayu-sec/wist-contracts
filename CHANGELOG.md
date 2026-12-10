@@ -3,6 +3,27 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.5] - 2026-12-10
+
+### 新增（第二个采集面：网卡全流量）
+
+- **`CollectionSourceKind::InterfaceFlow`**：按网卡采「不做地址过滤」的全量流记录。
+  target 语法 `iface:<name>`（1..15 字节，`[A-Za-z0-9_.@-]`），**拒绝 `auto` 与空** ——
+  「按名字采」就是它的全部意义，接受 `auto` 会让平台无法预期拿到哪张卡。
+  解析失败的错误文案直接告诉调用方该改什么（`InterfaceFlowTargetError::as_message`）。
+- **`nic_flow` 模块**：`RECORD_SCHEMA_NIC_V1 = "wist.nic_flow/v1"` 与 `NicFlowRecord`
+  （与 `HostFlowRecord` **同一类型**的别名，不是第二份形状）。两个面靠 `record_schema` 分，
+  所以形状漂移在这里是编译错误而不是两份文档对不上。
+- `is_executable_source` 认 `InterfaceFlow`（网关/管理面据此判定「这台机器能不能采」，
+  不认就会出现「授权了但永远 `unsupported`」）。
+
+### 兼容性
+
+- 报文结构**零变化**：新 kind 是枚举取值，新记录 schema 是字符串常量，没改任何已有类型。
+- 旧 agentd 不认识新 kind → 必须如实报 `unsupported`（不是静默忽略）。
+- 消费方若有**穷尽匹配** `CollectionSourceKind` 的 `match`，升到本版后需要补分支（编译期提示，
+  不会漏到运行期）。网关只需透传字符串，**零代码改动**。
+
 ## [0.17.4] - 2026-12-07
 
 ### 新增（凭据身份的唯一一份推导）
