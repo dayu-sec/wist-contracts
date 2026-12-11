@@ -3,6 +3,26 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.6] - 2026-12-11
+
+### 新增（网卡名由**平台按主机**指定）
+
+- **`INTERFACE_FLOW_PLATFORM_TARGET`（`"platform"`）**：`InterfaceFlow` 的 target 可以写它，
+  意思不是“一张叫 platform 的卡”，而是一条**声明**——「网卡由平台按主机落实」。
+  背景：采集目录是全网一份，而网卡名是每台主机的局部事实（NetBird 的覆盖网接口可能是
+  `wt0` / `wt1` / `enp1s0`），目录写死一个名字就等于把某台机器的局部事实当成全网事实。
+- **`is_dispatchable_source(kind, target)`**：网关视角的「能不能派下去」。
+  与 [`is_executable_source`] 只差一条：`InterfaceFlow:platform` **可派发**（网关派活前
+  换成 `iface:<name>`），但 **agentd 不可执行**（它拿不到网卡名，也不该猜）。
+- 配套：`is_platform_interface_flow_target(target)`（大小写不敏感，与 `auto` 同口径）。
+
+### 兼容性
+
+- 纯追加：没有改任何已有结构的字段，报文形状零变化。
+- **`accepts_target` / `is_executable_source` 保持严格**：`platform` 仍不算“本机可执行”——
+  这是故意的：agentd 收到未替换的 `platform` 必须报 `unsupported`（那是网关漏了替换的 bug 信号），
+  而不是自己猜一张卡。网关侧请用 `is_dispatchable_source`。
+
 ## [0.17.5] - 2026-12-10
 
 ### 新增（第二个采集面：网卡全流量）

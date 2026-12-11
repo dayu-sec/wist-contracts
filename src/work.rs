@@ -354,6 +354,10 @@ pub enum CollectionSourceKind {
     /// 不接受 `auto` —— 观测哪张卡是下发方的意图，不是本机的启发式。
     /// 语法与校验见 [`parse_interface_flow_target`]。
     ///
+    /// 目录是全网一份、网卡名却是每台机器的事，所以 target 还可以写
+    /// [`INTERFACE_FLOW_PLATFORM_TARGET`]（`platform`）：那是一个**声明**——
+    /// “网卡由平台按主机指定”——由网关派活前替换成具体名字。
+    ///
     /// 记录形状与 `HostFlow` 当前完全相同，但版本闸门不同（`wist.nic_flow/v1`），
     /// 见 [`crate::nic_flow`]。
     InterfaceFlow,
@@ -423,14 +427,17 @@ impl CollectionSourceKind {
         )
     }
 
-    /// 这条来源是否允许在本机采集。
+    /// 这条来源是否允许采集。
     ///
     /// **网关与 agentd 判定“某个 kind 能不能吃这个 target”只应调这一个函数**，
     /// 不要再旁路用 [`Self::auto_target_only`] 拼条件 —— 那样会漏掉 `KeyProcessMetrics`。
     ///
     /// - 自探域（Kafka / MySQL / PG / Doris / 容器）与 `HostFlow`：`target` 只能空或 `auto`；
     /// - 关键进程指标：`target` 是签名列表，**必须能解析**（未知前缀 / 空值 / 值里带空白一律拒）；
-    /// - 网卡全流量：`target` 是 `iface:<name>`，**必须能解析**（不接受空，也不接受 `auto`）；
+    /// - 网卡全流量：`target` 是 `iface:<name>`（不接受空，也不接受 `auto`）；
+    ///   [`INTERFACE_FLOW_PLATFORM_TARGET`]（`platform`）**不算可执行** —— 那是目录里
+    ///   给**网关**看的声明，agentd 拿到它解不出网卡名。派发侧的谓词是
+    ///   [`is_dispatchable_source`]。
     /// - 其余 kind 不看（文件路径等由 [`is_executable_source`] 判）。
     pub fn accepts_target(self, target: &str) -> bool {
         match self {
@@ -472,6 +479,35 @@ impl CollectionSourceKind {
 
 /// 网卡名的上限：`IFNAMSIZ - 1`（内核建不出更长的 netdev，这里就拒）。
 pub const IFNAME_MAX_LEN: usize = 15;
+
+/// [`CollectionSourceKind::InterfaceFlow`] 的「**网卡由平台按主机落实**」target。
+///
+/// 背景：产品内容（采集目录）是全网一份，而**每台主机的网卡名不一样**（NetBird 的
+/// 覆盖网接口可能是 `wt0`、`wt1`、`enp1s0`…）。让目录写死一个名字，就等于把某台机器的
+/// 局部事实当成了全网事实：写 `wt0` 的主机采不到 `wt1`，反之亦然。
+///
+/// 所以目录只声明**能力**（“在平台指定的网卡上采全流量”），具体名字由网关按**主机**存一份，
+/// 派活前替换成 `iface:<name>`：
+///
+/// ```text
+/// 目录: kind = "InterfaceFlow", target = "platform"
+/// 网关: agent-a 配了 eth9 → 下发 target = "iface:eth9"
+///        没配           → 这个单元不派（不适用，也不报错）
+/// ```
+///
+/// **agentd 永远不会读到这个值**：它收到 `platform` 就说明网关漏了替换那一步，
+/// 应当把它当「不可执行的来源」如实报出来（`unsupported`），而不是自己猜一张网卡。
+pub const INTERFACE_FLOW_PLATFORM_TARGET: &str = "platform";
+
+/// 这条 `InterfaceFlow` target 是不是 [`INTERFACE_FLOW_PLATFORM_TARGET`]。
+///
+/// 与 `auto` 同口径做**大小写不敏感**比较（配置/API 里写成 `Platform` 不该变成
+/// “认不出来于是不采”）。
+pub fn is_platform_interface_flow_target(target: &str) -> bool {
+    target
+        .trim()
+        .eq_ignore_ascii_case(INTERFACE_FLOW_PLATFORM_TARGET)
+}
 
 /// [`CollectionSourceKind::InterfaceFlow`] 的 target 前缀。
 const IFACE_TARGET_PREFIX: &str = "iface:";
@@ -521,7 +557,9 @@ impl InterfaceFlowTargetError {
 /// - 允许的字符集与内核 netdev 命名的实际用法对齐：`[A-Za-z0-9_.@-]`。
 ///   这也顺手挡住了 `/`、空白与后续 `format!` 拼接里的路径拐弯；
 /// - **`iface:auto` 拒绝**：全流量面的观测对象必须由下发方指定，
-///   本机自选网卡请用 `HostFlow:auto`（那是另一个采集面）。
+///   本机自选网卡请用 `HostFlow:auto`（那是另一个采集面）；
+/// - [`INTERFACE_FLOW_PLATFORM_TARGET`] 也拒绝：那是**目录里的声明**，不是网卡名；
+///   网关搬着它派活就是漏了“替换成具体名字”那一步。
 ///
 /// # Examples
 ///
@@ -534,6 +572,8 @@ impl InterfaceFlowTargetError {
 /// // `auto` 不是网卡名：它属于另一个采集面。
 /// assert!(parse_interface_flow_target("iface:auto").is_err());
 /// assert!(parse_interface_flow_target("wt0").is_err());
+/// // `platform` 是目录里的声明，网关必须先落实成具体网卡。
+/// assert!(parse_interface_flow_target("platform").is_err());
 /// ```
 pub fn parse_interface_flow_target(target: &str) -> Result<&str, InterfaceFlowTargetError> {
     let target = target.trim();
@@ -1299,6 +1339,23 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         "InterfaceFlow" => CollectionSourceKind::InterfaceFlow.accepts_target(target),
         _ => false,
     }
+}
+
+/// 网关视角：一条来源今天**能不能被派下去**。
+///
+/// 与 [`is_executable_source`] 只差一条：`InterfaceFlow:platform`（[`INTERFACE_FLOW_PLATFORM_TARGET`]）
+/// —— 目录里用它是声明「网卡由平台按主机指定」，**网关可派发**（先落实成 `iface:<name>`），
+/// 但 **agentd 不可执行**（它拿不到网卡名，也不该猜）。
+///
+/// 两个问题不能共用一个答案：
+/// * 网关用这个 → 目录装载、预检、授权都不会把合法内容判成非法；
+/// * agentd 用 [`is_executable_source`] → 真收到未替换的 `platform` 时如实报
+///   `unsupported`（那是网关漏了替换的 bug 信号，不是参数写法问题）。
+pub fn is_dispatchable_source(kind: &str, target: &str) -> bool {
+    if is_executable_source(kind, target) {
+        return true;
+    }
+    kind == "InterfaceFlow" && is_platform_interface_flow_target(target)
 }
 
 impl WorkSpecUnit {
@@ -2446,6 +2503,29 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    /// `platform` 是目录里的**声明**（网卡名由平台按主机落实），不是网卡名。
+    ///
+    /// 两边看的不是同一件事：
+    /// - 网关（目录装载 / 派发）：「可派发」—— [`is_dispatchable_source`]；
+    /// - agentd：「可执行」—— 解不出网卡名，收到它就说明网关漏了替换那一步。
+    #[test]
+    fn interface_flow_platform_target_is_a_declaration_not_a_name() {
+        assert!(is_platform_interface_flow_target("platform"));
+        assert!(is_platform_interface_flow_target("  Platform "));
+        assert!(!is_platform_interface_flow_target("iface:platform"));
+        assert!(!is_platform_interface_flow_target("platforms"));
+
+        // 网关可派发（它会在派活前替换成 `iface:<name>`）…
+        assert!(is_dispatchable_source("InterfaceFlow", "platform"));
+        // …但 agentd 不可执行（目录装载期就不会把这一条当成“能采”）。
+        assert!(!is_executable_source("InterfaceFlow", "platform"));
+        assert!(!CollectionSourceKind::InterfaceFlow.accepts_target("platform"));
+        assert_eq!(
+            parse_interface_flow_target("platform"),
+            Err(InterfaceFlowTargetError::MissingPrefix)
+        );
     }
 
     /// `InterfaceFlow` **不是** auto 型：空 target 也不行（与 `HostFlow` 刚好相反）。
