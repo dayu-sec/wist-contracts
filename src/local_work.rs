@@ -149,6 +149,28 @@ pub mod collection_reason_kind {
     /// 不得把整个面拉成 `partial`。
     pub const NO_TARGETS: &str = "no_targets";
 
+    /// **WEC / 审计策略未开启**：通道读得到、权限也够，但目标事件**根本不会被产生**。
+    ///
+    /// 与 [`NO_CONTENT`] 的分界：那是"这一轮没有"，这是"永远不会有"。Windows 的
+    /// Security 通道在默认审计策略下就是这样——把它报成 `no_content`，现场会得出
+    /// "这台机器很干净"的相反结论。
+    pub const AUDIT_POLICY_OFF: &str = "audit_policy_off";
+    /// **通道不存在**：角色未安装 / 镜像被裁剪 / 通道名拼错。
+    ///
+    /// 与 [`NO_CONTENT`]、[`PERMISSION`] 是三个不同结论：通道在但没有事件、通道在但没有权限、
+    /// 通道根本不在。混成一个值，排障第一步就会走错方向。
+    pub const CHANNEL_MISSING: &str = "channel_missing";
+    /// **进程受保护（PPL）**：连 LocalSystem 也打不开句柄（Defender、LSA 等）。
+    ///
+    /// 与 [`PERMISSION`] 的分界：那是"提权就能读"，这是"永远读不到"。并成 `permission`
+    /// 会让现场一遍遍尝试加权限。
+    pub const PROTECTED_PROCESS: &str = "protected_process";
+    /// **共享冲突**：文件被写方以独占方式打开（`ERROR_SHARING_VIOLATION` = 32）。
+    ///
+    /// 与 [`PERMISSION`]（`ERROR_ACCESS_DENIED` = 5）是**不同错误码**：前者要请对方放开共享，
+    /// 后者要提权。混用会让排障方向完全反过来。
+    pub const SHARING_VIOLATION: &str = "sharing_violation";
+
     pub const ALL: &[&str] = &[
         MISSING_TOOL,
         MISSING_DEPENDENCY,
@@ -167,6 +189,10 @@ pub mod collection_reason_kind {
         STANDBY,
         METRIC_PARTIAL,
         NO_TARGETS,
+        AUDIT_POLICY_OFF,
+        CHANNEL_MISSING,
+        PROTECTED_PROCESS,
+        SHARING_VIOLATION,
     ];
 }
 
@@ -432,6 +458,19 @@ mod tests {
         }
         for expected in ["success", "partial", "failure", "cancelled", "pending"] {
             assert!(collection_result::ALL.contains(&expected));
+        }
+        // Windows 采集面依赖这四个值把"为什么没有数据"分开；缺一个就会退化成
+        // `no_content` / `permission` 的糊状结论（见各自的文档注释）。
+        for expected in [
+            "audit_policy_off",
+            "channel_missing",
+            "protected_process",
+            "sharing_violation",
+        ] {
+            assert!(
+                collection_reason_kind::ALL.contains(&expected),
+                "{expected} 必须在闭集里：Windows 采集面用它区分「没权限」与「永远不会有」"
+            );
         }
     }
 

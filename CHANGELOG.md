@@ -3,6 +3,42 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.7] - 2026-12-12
+
+### 新增（Windows 采集面：把「为什么没有数据」分开）
+
+新增 4 个 `collection_reason_kind`，**都是既有值的"更精确版本"**，不是新功能面：
+
+- **`audit_policy_off`**：通道读得到、权限也够，但目标事件**根本不会被产生**（Windows
+  Security 通道在默认审计策略下就是这样）。与 `no_content` 的分界是「永远不会有」vs「这轮没有」——
+  混用会让现场得出"这台机器很干净"的相反结论。
+- **`channel_missing`**：通道不存在（角色未安装 / 镜像裁剪 / 名字拼错）。与 `no_content`、
+  `permission` 是三个不同结论，混成一个值排障第一步就走错方向。
+- **`protected_process`**：PPL 进程（Defender、LSA 等）连 LocalSystem 也打不开。
+  与 `permission` 的分界是「永远读不到」vs「提权就能读」。
+- **`sharing_violation`**：文件被写方独占打开（`ERROR_SHARING_VIOLATION` = 32）。
+  与 `permission`（`ERROR_ACCESS_DENIED` = 5）是**不同错误码**，处理方向相反（请对方放开共享
+  vs 提权）。
+
+### 版本号说明
+
+按**补丁**号发布（0.17.6 → 0.17.7），尽管这是「新增公开常量」。原因不是语义化版本写错，而是
+Cargo 的兼容规则：`wist-api` / `wist-metrics` / `wist-validate` 都声明 `wist-contracts = "0.17"`
+（`^0.17` = `>=0.17.0, <0.18.0`）。发 0.18.0 会让这条链**解析失败**，被迫同时发四个 crate
+才能开始用这四个字符串常量；发 0.17.7 则整条链直接可解析。
+
+这与本仓既有做法一致（0.17.5 新增 `CollectionSourceKind::InterfaceFlow` 也是补丁位）。
+真要做**破坏性**契约变更时再升 0.18 / 1.0，并走协调发布。
+
+
+### 兼容性
+
+- **纯追加**：只新增常量与 `ALL` 中的条目，不改任何既有结构或取值。
+- ⚠️ **网关/页面若对 `kind` 做闭集校验，必须与 agentd 同版本升级**；否则收到新值时
+  要么丢弃、要么把整条采集状态判成非法。发布顺序：contracts → 网关 → agentd。
+- 旧版消费者不认识新值时的行为由各自决定；agentd 侧在 contracts 升级前用
+  `detail` 前缀（`audit_policy_off: ...`）过渡。
+
 ## [0.17.6] - 2026-12-11
 
 ### 新增（网卡名由**平台按主机**指定）
