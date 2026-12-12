@@ -3,6 +3,22 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.9] - 2026-12-12
+
+### 新增
+
+- **`CHANNEL_DISABLED`**（`"channel_disabled"`）：通道存在、权限也够，但被管理员关闭。
+  与 `channel_missing`（通道不在）、`no_content`（这轮没有）都不同 —— 关着的通道只回空集，
+  与"安静"看起来一模一样。
+- **`WIN_EVTX_CHANNEL`**（`"win-evtx-channel"`）：附加通道的 exporter id，
+  形如 `win-evtx-channel:<通道名>`。单开一个 id 而不是让 `win-evtx-system` 带 arg：
+  后者的语义是"那个固定通道"，允许它带别的通道名会让写法合法但不合语义。
+  **通道名不允许通配**（`*` / `?`）：一条 `*` 等于把整机所有通道灌进网关。
+
+### 兼容性
+
+- 纯追加；平台过滤仍由 agentd 的 `LogsCapabilities.exporters` 负责。
+
 ## [0.17.8] - 2026-12-12
 
 ### 新增（Windows 事件日志的 exporter 词表）

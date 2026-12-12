@@ -165,6 +165,12 @@ pub mod collection_reason_kind {
     /// 与 [`PERMISSION`] 的分界：那是"提权就能读"，这是"永远读不到"。并成 `permission`
     /// 会让现场一遍遍尝试加权限。
     pub const PROTECTED_PROCESS: &str = "protected_process";
+    /// **通道被关闭**：通道存在、权限也够，但管理员把它关了。
+    ///
+    /// 与 [`CHANNEL_MISSING`] 的分界：那是"通道不在"（装角色），这是"通道在但关着"
+    /// （改配置）。与 [`NO_CONTENT`] 的分界同 [`AUDIT_POLICY_OFF`]：关着的通道只回空集，
+    /// 与"这段时间没有事件"看起来一模一样。
+    pub const CHANNEL_DISABLED: &str = "channel_disabled";
     /// **共享冲突**：文件被写方以独占方式打开（`ERROR_SHARING_VIOLATION` = 32）。
     ///
     /// 与 [`PERMISSION`]（`ERROR_ACCESS_DENIED` = 5）是**不同错误码**：前者要请对方放开共享，
@@ -191,6 +197,7 @@ pub mod collection_reason_kind {
         NO_TARGETS,
         AUDIT_POLICY_OFF,
         CHANNEL_MISSING,
+        CHANNEL_DISABLED,
         PROTECTED_PROCESS,
         SHARING_VIOLATION,
     ];
@@ -464,6 +471,7 @@ mod tests {
         for expected in [
             "audit_policy_off",
             "channel_missing",
+            "channel_disabled",
             "protected_process",
             "sharing_violation",
         ] {

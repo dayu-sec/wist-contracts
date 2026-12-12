@@ -1297,12 +1297,22 @@ pub const EXPORTER_IDS: &[&str] = &[
     // System/Application 谁都能读；合成一个 id 会让"只派 System"做不到。
     WIN_EVTX_SYSTEM,
     WIN_EVTX_APPLICATION,
+    WIN_EVTX_CHANNEL,
 ];
 
 /// Windows 事件日志 `System` 通道。
 pub const WIN_EVTX_SYSTEM: &str = "win-evtx-system";
 /// Windows 事件日志 `Application` 通道。
 pub const WIN_EVTX_APPLICATION: &str = "win-evtx-application";
+/// Windows 事件日志的**任意显式通道**：`win-evtx-channel:<通道名>`。
+///
+/// 为什么单开一个 id 而不是让上面两个带 arg：`System`/`Application` 是"总是可读"的两个，
+/// 语义固定；附加通道是"管理员明确点名才采"，两者混在一个 id 上会让
+/// `win-evtx-system:Acme/Operational` 这种写法变得合法——那个 id 不该有别的通道。
+///
+/// 通道名必须是**显式名字**，不允许通配（`*` / `?`）：一条 `*` 等于把整台机器所有通道
+/// 灌进网关，且会随软件安装悄悄变多。
+pub const WIN_EVTX_CHANNEL: &str = "win-evtx-channel";
 
 /// 把一个 `Exporter` 目标拆成 `(id, arg)`：`"dmesg:panic"` → `("dmesg", Some("panic"))`。
 ///
@@ -1569,7 +1579,7 @@ mod tests {
     fn the_windows_event_log_exporters_are_in_the_vocabulary() {
         // 两个通道是**两个 id**：Security 要 SeSecurityPrivilege 且依赖审计策略，
         // System/Application 谁都能读；合成一个就做不到「只派 System」。
-        for id in [WIN_EVTX_SYSTEM, WIN_EVTX_APPLICATION] {
+        for id in [WIN_EVTX_SYSTEM, WIN_EVTX_APPLICATION, WIN_EVTX_CHANNEL] {
             assert!(EXPORTER_IDS.contains(&id), "{id} 不在闭集里");
             assert!(is_known_exporter(id), "{id} 不能被 is_known_exporter 认出来");
             assert!(
