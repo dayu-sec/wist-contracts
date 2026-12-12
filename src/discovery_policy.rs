@@ -206,7 +206,15 @@ mod tests {
         for platform in ["macos", "linux"] {
             assert!(DISCOVERY_PLATFORMS.contains(&platform), "{platform}");
         }
-        for aspect in ["host", "network", "process", "endpoint", "container", "k8s", "package"] {
+        for aspect in [
+            "host",
+            "network",
+            "process",
+            "endpoint",
+            "container",
+            "k8s",
+            "package",
+        ] {
             assert!(DISCOVERY_ASPECTS.contains(&aspect), "{aspect}");
         }
     }
