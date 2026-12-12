@@ -1292,7 +1292,17 @@ pub const EXPORTER_IDS: &[&str] = &[
     "dmesg",
     "auditd-execve",
     KERNEL_LOG_EXPORTER,
+    // Windows 事件日志（进程内 EvtApi，不是外部命令）。两个通道分开成两个 id：
+    // 权限与噪声完全不同——Security 需要 SeSecurityPrivilege 且依赖审计策略，
+    // System/Application 谁都能读；合成一个 id 会让"只派 System"做不到。
+    WIN_EVTX_SYSTEM,
+    WIN_EVTX_APPLICATION,
 ];
+
+/// Windows 事件日志 `System` 通道。
+pub const WIN_EVTX_SYSTEM: &str = "win-evtx-system";
+/// Windows 事件日志 `Application` 通道。
+pub const WIN_EVTX_APPLICATION: &str = "win-evtx-application";
 
 /// 把一个 `Exporter` 目标拆成 `(id, arg)`：`"dmesg:panic"` → `("dmesg", Some("panic"))`。
 ///
@@ -1553,6 +1563,22 @@ mod tests {
         assert!(is_executable_source("Exporter", KERNEL_LOG_EXPORTER));
         // 前缀相似但不是同一个 ID：不能靠 starts_with 之类的模糊匹配混过去。
         assert!(!is_known_exporter("journalctl-kernelx"));
+    }
+
+    #[test]
+    fn the_windows_event_log_exporters_are_in_the_vocabulary() {
+        // 两个通道是**两个 id**：Security 要 SeSecurityPrivilege 且依赖审计策略，
+        // System/Application 谁都能读；合成一个就做不到「只派 System」。
+        for id in [WIN_EVTX_SYSTEM, WIN_EVTX_APPLICATION] {
+            assert!(EXPORTER_IDS.contains(&id), "{id} 不在闭集里");
+            assert!(is_known_exporter(id), "{id} 不能被 is_known_exporter 认出来");
+            assert!(
+                is_executable_source("Exporter", id),
+                "{id} 必须可派（平台过滤由能力上报负责，不是这里）"
+            );
+        }
+        // 不带通道后缀的写法不是合法 id：`win-evtx` 这种含糊名会让"派哪个通道"变成猜。
+        assert!(!is_known_exporter("win-evtx"));
     }
 
     // ── 能力协商（D7）：词表与判定同源 ──

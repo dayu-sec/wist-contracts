@@ -3,6 +3,22 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.8] - 2026-12-12
+
+### 新增（Windows 事件日志的 exporter 词表）
+
+- **`WIN_EVTX_SYSTEM` / `WIN_EVTX_APPLICATION`**（`"win-evtx-system"` / `"win-evtx-application"`）：
+  Windows 事件日志的两个采集通道，加进 [`EXPORTER_IDS`]。
+- **为什么是两个 id 而不是一个**：Security 通道要 `SeSecurityPrivilege` 且依赖审计策略
+  （没有策略时"永远不会有事件"），System/Application 谁都能读、噪声也完全不同。
+  合成一个 id 就做不到"只派 System"这种最常见的部署形态。
+
+### 兼容性
+
+- 纯追加。平台过滤仍由 agentd 的 `LogsCapabilities.exporters` 负责：Linux/macOS 的 agentd
+  不会声明这两个 id，网关据此不下发；`is_executable_source` 本身是按词表判断、不看平台。
+- 网关侧要能派这两个 exporter（把对应采集单元开 `active`），见本仓约定的"四侧同改"。
+
 ## [0.17.7] - 2026-12-12
 
 ### 新增（Windows 采集面：把「为什么没有数据」分开）
