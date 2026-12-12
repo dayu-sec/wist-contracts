@@ -1107,11 +1107,24 @@ impl WorkSpec {
 ///
 /// 注意：kind 对了**还不够** —— 目标形态也有限制，见 [`is_executable_source`]：
 /// `FileGlob` 要是**绝对路径**（显式路径或受支持的 glob）、`Exporter` 要是**已知导出器 ID**、
-/// `HostFlow` 的 `target` 只能是 `auto`（含空）。
+/// `HostFlow` 与自探域的指标（Kafka / MySQL / PG / Doris / 容器）`target` 只能是 `auto`（含空）、
+/// `KeyProcessMetrics` 的 `target` 要能解析成签名列表。
 /// 只按 kind 判会把「`**` 递归」「`~` 与相对路径」「写错的导出器」「写死的网卡名」
 /// 当成可采，而那在采集端落不了地。
-pub const EXECUTABLE_SOURCE_KINDS: &[&str] =
-    &["FileGlob", "MetricInterval", "Exporter", "HostFlow"];
+pub const EXECUTABLE_SOURCE_KINDS: &[&str] = &[
+    "FileGlob",
+    "MetricInterval",
+    "Exporter",
+    "HostFlow",
+    // 外部系统指标（自探域）：端点由 agentd 自己探，`target` 只认 `auto`。
+    "KafkaCluster",
+    "MysqlInstance",
+    "PostgresInstance",
+    "DorisCluster",
+    // 主机侧指标：采哪些进程 / 容器是**本机事实**，平台指定不出来。
+    "KeyProcessMetrics",
+    "ContainerMetrics",
+];
 
 /// 目标里有没有通配元字符 —— 有就说明它不是**显式单路径**。
 pub fn has_glob_meta(target: &str) -> bool {
@@ -1354,6 +1367,17 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         // 主机流记录：网卡只能本机自探 —— `target` 只认 `auto`（与自探域同一个谓词，
         // 不在这里另写一份判定）。
         "HostFlow" => CollectionSourceKind::HostFlow.accepts_target(target),
+        // 外部系统指标（Kafka / MySQL / PostgreSQL / Doris）与主机侧的关键进程 / 容器指标：
+        // 观测对象与端点都来自 agentd 本机自探，`target` 只认空 / `auto`；
+        // `KeyProcessMetrics` 的 `target` 是签名列表（`unit:` / `exe:` / `port:` / `cmdline:`），
+        // 必须能解析。一律复用 `accepts_target`，不在这里另写一份判定。
+        //
+        // 漏掉这几个 kind 的后果不是“少一个面”：知识库里 `linux-kafka-metrics` 这类单元
+        // 会被判成「status = active 但没有一条来源 agentd 能采」，整包装载直接失败。
+        "KafkaCluster" | "MysqlInstance" | "PostgresInstance" | "DorisCluster"
+        | "KeyProcessMetrics" | "ContainerMetrics" => {
+            CollectionSourceKind::parse(kind).is_some_and(|parsed| parsed.accepts_target(target))
+        }
         // 网卡全流量：与 `HostFlow` 刚好相反 —— 网卡由下发方指定（`iface:<name>`）。
         // 与 `HostFlow` 同一个先例：kind 与可执行性一起上线（采集器已接）。
         "InterfaceFlow" => CollectionSourceKind::InterfaceFlow.accepts_target(target),
@@ -1550,6 +1574,52 @@ mod tests {
     }
 
     #[test]
+    fn self_probed_metric_sources_are_executable() {
+        // 自探域：`target` 只认空 / `auto`。这些 kind 以前一律被判「不可执行」，
+        // 网关装载知识包时会把 `linux-kafka-metrics` 这类单元整条拒掉。
+        for kind in [
+            "KafkaCluster",
+            "MysqlInstance",
+            "PostgresInstance",
+            "DorisCluster",
+            "ContainerMetrics",
+        ] {
+            assert!(is_executable_source(kind, "auto"), "{kind}");
+            assert!(is_executable_source(kind, ""), "{kind}");
+            assert!(is_executable_source(kind, " AUTO "), "{kind}");
+            // 写死地址等于给网关开 SSRF 面：端点只能来自 agent 自探。
+            assert!(!is_executable_source(kind, "10.0.0.1:9092"), "{kind}");
+        }
+        // 关键进程：签名列表必须能解析，未知前缀整条不合法。
+        assert!(is_executable_source("KeyProcessMetrics", "exe:kafka"));
+        assert!(is_executable_source(
+            "KeyProcessMetrics",
+            "unit:kafka|port:9092"
+        ));
+        assert!(!is_executable_source("KeyProcessMetrics", "bogus:kafka"));
+        assert!(!is_executable_source("KeyProcessMetrics", ""));
+    }
+
+    #[test]
+    fn every_executable_kind_has_an_executable_target() {
+        // 漂移守卫：往 `EXECUTABLE_SOURCE_KINDS` 里加 kind 却没在 `is_executable_source`
+        // 里接上，会让报错文案说「这些都能采」而实现说不能。
+        fn sample(kind: &str) -> &'static str {
+            match kind {
+                "FileGlob" => "/var/log/app.log",
+                "Exporter" => "smartctl",
+                "MetricInterval" => "15s",
+                "KeyProcessMetrics" => "exe:kafka",
+                "InterfaceFlow" => "iface:wt0",
+                _ => "auto",
+            }
+        }
+        for kind in EXECUTABLE_SOURCE_KINDS {
+            assert!(is_executable_source(kind, sample(kind)), "{kind}");
+        }
+    }
+
+    #[test]
     fn exporter_targets_split_into_a_known_id_and_an_optional_arg() {
         assert_eq!(parse_exporter_target("smartctl"), Some(("smartctl", None)));
         assert_eq!(
@@ -1581,7 +1651,10 @@ mod tests {
         // System/Application 谁都能读；合成一个就做不到「只派 System」。
         for id in [WIN_EVTX_SYSTEM, WIN_EVTX_APPLICATION, WIN_EVTX_CHANNEL] {
             assert!(EXPORTER_IDS.contains(&id), "{id} 不在闭集里");
-            assert!(is_known_exporter(id), "{id} 不能被 is_known_exporter 认出来");
+            assert!(
+                is_known_exporter(id),
+                "{id} 不能被 is_known_exporter 认出来"
+            );
             assert!(
                 is_executable_source("Exporter", id),
                 "{id} 必须可派（平台过滤由能力上报负责，不是这里）"

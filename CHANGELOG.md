@@ -3,6 +3,28 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.11] - 2026-12-13
+
+### 修复
+
+- **`EXECUTABLE_SOURCE_KINDS` / `is_executable_source` 补上 agentd 本来就能采的指标 kind**：
+  `KafkaCluster`、`MysqlInstance`、`PostgresInstance`、`DorisCluster`、`KeyProcessMetrics`、
+  `ContainerMetrics`。
+
+  以前这 6 个 kind 一律被判成「agentd 不能执行」，后果不是“少一个面”而是**整包装载失败**：
+  知识库的 `linux-kafka-metrics` 单元声明 `KafkaCluster` + `auto`，网关装载时报
+  `unit linux-kafka-metrics: status = active but no source agentd can collect`，
+  一个单元把整份目录顶掉。agentd 侧同样受影响：`WorkSpecUnit::unsupported_sources`
+  会把这些来源报成 `unsupported`，即使对应的指标探针一直在采。
+
+  判定一律复用 `CollectionSourceKind::accepts_target`（自探域 `target` 只认空 / `auto`；
+  `KeyProcessMetrics` 必须是可解析的签名列表），不另写一份规则。
+
+### 兼容性
+
+- 纯放宽：原本合法的内容不受影响；原本被判非法的自探指标来源现在会被接受。
+- 网关不需要改代码，抬 patch 版本即可（知识库与网关的启动失败随之消失）。
+
 ## [0.17.10] - 2026-12-12
 
 ### 新增（Windows 服务面）
