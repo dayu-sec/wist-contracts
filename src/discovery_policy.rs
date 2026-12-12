@@ -25,10 +25,13 @@ use serde::{Deserialize, Serialize};
 ///
 /// 用字符串而不是 Rust 枚举承载：它同时是**探针名**（`DiscoveryProbe::name()` 返回的
 /// `"host"` / `"process"` …），agentd 侧直接拿它查表，不必再维护一层映射。
-pub const DISCOVERY_ASPECTS: [&str; 7] = [
+pub const DISCOVERY_ASPECTS: [&str; 8] = [
     "host",
     "network",
     "process",
+    // Windows 的"服务清单"是一个独立实体面（不是进程的属性）：
+    // 服务有自己的启动类型、账户、可执行路径，答案与"进程在不在跑"不是一回事。
+    "service",
     "endpoint",
     "container",
     "k8s",
@@ -36,7 +39,10 @@ pub const DISCOVERY_ASPECTS: [&str; 7] = [
 ];
 
 /// 平台闭集。
-pub const DISCOVERY_PLATFORMS: [&str; 2] = ["macos", "linux"];
+///
+/// `windows` 从 0.17.10 起进来：Windows Server 是 v1 的交付目标，网关按平台过滤
+/// 策略时如果闭集里没有它，Windows 机器的策略会**全部落空**（看起来像"没下发"）。
+pub const DISCOVERY_PLATFORMS: [&str; 3] = ["macos", "linux", "windows"];
 
 /// 单个发现方向的策略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
@@ -183,6 +189,26 @@ mod tests {
         // 静默忽略会让「网关发了新字段、agentd 装作没看见」变成长期无声的语义分叉。
         let json = r#"{"policy_version":1,"published_at":"x","policies":[],"extra":true}"#;
         assert!(serde_json::from_str::<DiscoveryAspectPolicySet>(json).is_err());
+    }
+
+    /// 平台/方向闭集是网关过滤策略的依据：少了谁，谁的策略就**静默落空**。
+    #[test]
+    fn windows_and_the_service_aspect_are_in_the_closed_sets() {
+        assert!(
+            DISCOVERY_PLATFORMS.contains(&"windows"),
+            "Windows 机器的策略会全部落空"
+        );
+        assert!(
+            DISCOVERY_ASPECTS.contains(&"service"),
+            "服务面的策略无处可挂"
+        );
+        // 既有平台/方向不能因为这次追加而丢
+        for platform in ["macos", "linux"] {
+            assert!(DISCOVERY_PLATFORMS.contains(&platform), "{platform}");
+        }
+        for aspect in ["host", "network", "process", "endpoint", "container", "k8s", "package"] {
+            assert!(DISCOVERY_ASPECTS.contains(&aspect), "{aspect}");
+        }
     }
 
     #[test]

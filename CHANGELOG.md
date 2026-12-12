@@ -3,6 +3,20 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.10] - 2026-12-12
+
+### 新增（Windows 服务面）
+
+- **`DISCOVERY_ASPECTS` 增加 `"service"`**（7 → 8）：Windows 服务是一个**独立实体面**
+  —— 服务有自己的启动类型、账户、可执行路径，和"进程在不在跑"不是一回事。
+- **`DISCOVERY_PLATFORMS` 增加 `"windows"`**（2 → 3）：网关按平台过滤策略时，
+  闭集里没有 windows 会让 Windows 机器的策略**全部静默落空**（看起来像"没下发"）。
+
+### 兼容性
+
+- 纯追加。策略表（`wist-knowledge/aspect-policies.toml`）需要为 `service` 补一行
+  （默认周期/上下限），否则该面只用探针内置默认值。
+
 ## [0.17.9] - 2026-12-12
 
 ### 新增
