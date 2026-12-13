@@ -25,13 +25,21 @@ use serde::{Deserialize, Serialize};
 ///
 /// 用字符串而不是 Rust 枚举承载：它同时是**探针名**（`DiscoveryProbe::name()` 返回的
 /// `"host"` / `"process"` …），agentd 侧直接拿它查表，不必再维护一层映射。
-pub const DISCOVERY_ASPECTS: [&str; 8] = [
+pub const DISCOVERY_ASPECTS: [&str; 11] = [
     "host",
     "network",
     "process",
     // Windows 的"服务清单"是一个独立实体面（不是进程的属性）：
     // 服务有自己的启动类型、账户、可执行路径，答案与"进程在不在跑"不是一回事。
     "service",
+    // 办公终端三面（v0.18.0）：
+    // - `session`：谁在用这台机器（每会话一条，交互身份与登录时间）；
+    // - `autostart`：开机自启/持久化点（注册表 Run、计划任务、LaunchAgents…）；
+    // - `device`：外设与可移动存储（USB 序列号、首次/最近出现）。
+    // 软件与补丁**不新开面**：复用已有的 `package`。
+    "session",
+    "autostart",
+    "device",
     "endpoint",
     "container",
     "k8s",
