@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.18.1] - 2026-12-16
+
+### 新增
+
+- **扩展事实契约 `wist.extfact.process/v1`**（`extended_fact` 模块）：调查任务完成时
+  产出的进程扩展事实，用于把 `ppid` / 账号 / `executable` / 真实启动时间合并进 Atlas
+  进程视图；与调查报告（`IVSREP` → evidence）分开，不走 discovery 的 `stale_at` 语义。
+  - `ProcessExtendedFact::validate()` 校验 `schema` / `topic` 闸门、账号 `kind` 闭集
+    （`unix-uid` / `windows-sid`）与必填非空；键集由 `deny_unknown_fields` 锁定。
+  - `identity` 必须与 discovery 的进程身份令牌同源且**必填非空**，Atlas 仅按
+    `(tenant, host, pid, identity)` 匹配，避免 PID 复用误合并。
+  - 首期不包含 `command_line` / `process_state` / `memory_rss`。
+- 标准样本 `fixtures/extended-fact/process-v1.json`。
+
+### 兼容性
+
+- 纯新增模块与 fixture，未改动既有类型；旧消费方不受影响。
+
 ## [0.18.0] - 2026-12-13
 
 ### 新增

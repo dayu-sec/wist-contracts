@@ -11,6 +11,7 @@ pub mod discovery_policy;
 pub mod enrollment;
 pub mod execution_state;
 pub mod exporter;
+pub mod extended_fact;
 pub mod fact_summary;
 pub mod host_flow;
 pub mod ingest;
