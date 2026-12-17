@@ -36,9 +36,13 @@
 
 /// 网卡全流量记录（与 `HostFlowRecord` 同形状，见模块文档）。
 pub use crate::host_flow::HostFlowRecord as NicFlowRecord;
+pub use crate::host_flow::HostFlowV2Record as NicFlowV2Record;
 
 /// v1 记录版本。与 [`crate::host_flow::RECORD_SCHEMA_V1`] 是**两个**闸门。
 pub const RECORD_SCHEMA_NIC_V1: &str = "wist.nic_flow/v1";
+
+/// v2 记录版本。与 [`crate::host_flow::RECORD_SCHEMA_V2`] 是**两个**闸门。
+pub const RECORD_SCHEMA_NIC_V2: &str = "wist.nic_flow/v2";
 
 #[cfg(test)]
 mod tests {
@@ -61,7 +65,34 @@ mod tests {
     #[test]
     fn the_nic_schema_is_its_own_gate() {
         assert_ne!(RECORD_SCHEMA_NIC_V1, crate::host_flow::RECORD_SCHEMA_V1);
+        assert_ne!(RECORD_SCHEMA_NIC_V2, crate::host_flow::RECORD_SCHEMA_V2);
+        assert_ne!(RECORD_SCHEMA_NIC_V2, RECORD_SCHEMA_NIC_V1);
         assert!(RECORD_SCHEMA_NIC_V1.starts_with("wist."));
+        assert!(RECORD_SCHEMA_NIC_V2.starts_with("wist."));
+    }
+
+    /// v2 网卡全流量与 v2 主机流共用同一形状，只换 `record_schema` 闸门。
+    #[test]
+    fn the_nic_v2_schema_parses_with_the_shared_v2_shape() {
+        let mut value: serde_json::Value =
+            serde_json::to_value(crate::host_flow::HostFlowV2Record::from_v1(
+                serde_json::from_str::<NicFlowRecord>(&wire_json(
+                    crate::host_flow::RECORD_SCHEMA_V1,
+                ))
+                .expect("v1 wire"),
+                crate::flow_origin::TRAFFIC_ROLE_ENDPOINT,
+                crate::flow_origin::INSTIGATED_BY_LOCAL,
+                crate::flow_origin::INITIATED_DIRECTION_OUT,
+                None,
+            ))
+            .expect("v2 json");
+        value.as_object_mut().expect("object").insert(
+            "record_schema".to_string(),
+            serde_json::Value::String(RECORD_SCHEMA_NIC_V2.to_string()),
+        );
+        let record: NicFlowV2Record = serde_json::from_value(value).expect("nic v2 parse");
+        assert_eq!(record.record_schema, RECORD_SCHEMA_NIC_V2);
+        assert_eq!(record.validate(), Ok(()));
     }
 
     /// 闸门是**取值**不是类型：同一份正文换个 `record_schema` 就能互解 ——

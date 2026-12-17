@@ -3,6 +3,34 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.18.2] - 2026-12-17
+
+### 新增
+
+- **流来源/角色词表 `flow_origin`**：`traffic_role`（`endpoint` / `forwarded` /
+  `unknown`）、`instigated_by`（`local` / `remote` / `unknown`）、
+  `initiated_direction`（`in` / `out` / `unknown`）与 `tcp_flags` 证据串
+  （`syn` / `syn+ack`）。`forwarded` 只属于 `traffic_role`，用于 routing peer /
+  NAT 网关 / k8s Node 等两端均非本机的转发流量；此时 `instigated_by` 保持
+  `unknown`，不得因 hook 方向是 egress 就判成 `local`。
+- **内网关注流记录 `wist.internal_flow/v1`**（`internal_flow` 模块）：会话级记录
+  （`first_seen` / `last_seen` / `bytes` / `packets` + `rule_id` + 来源角色/发起方），
+  与 `host_flow/v1` / `nic_flow/v1` 的窗口聚合分开；`validate()` 锁闭集、
+  `forwarded/unknown` 的 `instigated_by=unknown` 约束与 `partial_reason` 闭集。
+- **内网关注采集来源 `InternalFlow` 与规则 target**（`internal_flow_rule` 模块，
+  `work.rs` 重新导出）：新增 `CollectionSourceKind::InternalFlow`，`target` 语法为
+  `rule:<id>|cidr:<cidr>[|cidr:...][|port:<n>...][|iface:<name>]`；
+  `parse_internal_flow_target` 校验 CIDR 主机位/前缀、端口范围与闭集上限，
+  `InternalFlowTarget::matches` 锁定「CIDR 任一端命中 + 端口任一端命中」口径。
+- **窗口流记录 v2**：`wist.host_flow/v2` / `wist.nic_flow/v2`（`HostFlowV2Record` /
+  `NicFlowV2Record` 别名，`from_v1` 转换 + `validate`）。在 v1 字段集上恒增
+  `traffic_role` / `instigated_by` / `initiated_direction`，可选 `tcp_flags`；
+  `deny_unknown_fields` 与 v1 版本闸门不变。
+
+### 兼容性
+
+- 纯新增模块与词表常量，未改动既有类型与线上 JSON；旧消费方不受影响。
+
 ## [0.18.1] - 2026-12-16
 
 ### 新增

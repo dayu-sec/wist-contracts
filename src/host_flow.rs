@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 /// v1 记录版本。改字段语义要升它（不要悄悄改）。
 pub const RECORD_SCHEMA_V1: &str = "wist.host_flow/v1";
 
+/// v2 记录版本：在 v1 字段集上恒增来源/发起方字段（见 [`HostFlowV2Record`]）。
+pub const RECORD_SCHEMA_V2: &str = "wist.host_flow/v2";
+
 /// 观测来源：主机侧 eBPF。下游据此与云侧 VPC 流日志**择一**使用，不相加。
 pub const SOURCE_HOST_EBPF: &str = "host_ebpf";
 /// 覆盖标记：主机视角 —— 看不到在到达网卡之前就被云侧策略丢弃的流量。
@@ -126,6 +129,160 @@ pub struct HostFlowRecord {
     pub partial: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_reason: Option<String>,
+}
+
+/// 一条窗口记录 v2：v1 字段全部保留，新增连接来源/发起方语义。
+///
+/// 与 [`HostFlowRecord`] 一样是 `deny_unknown_fields`；`record_schema` 是版本闸门。
+/// 新增的 4 个字段（口径见 [`crate::flow_origin`]）：
+/// - `traffic_role`：`endpoint` / `forwarded` / `unknown`（恒出现）；
+/// - `instigated_by`：`local` / `remote` / `unknown`（恒出现；仅 `endpoint` 可为
+///   `local`/`remote`，`forwarded`/`unknown` 恒 `unknown`）；
+/// - `initiated_direction`：`in` / `out` / `unknown`（恒出现）；
+/// - `tcp_flags`：`syn` / `syn+ack`（仅握手证据存在时出现）。
+///
+/// 旧消费方看到缺这些字段的 v1 记录，应一律按 `unknown` 处理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostFlowV2Record {
+    pub record_schema: String,
+    pub source: String,
+    pub coverage: String,
+    pub capture: String,
+    pub collector_instance_id: String,
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    pub kernel: String,
+    pub ifname: String,
+    pub ifindex: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_mac: Option<String>,
+    pub local_addrs: Vec<String>,
+    pub direction: String,
+    pub protocol: String,
+    pub srcaddr: String,
+    pub dstaddr: String,
+    pub srcport: String,
+    pub dstport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_unavailable: Option<bool>,
+    pub start: u64,
+    pub end: u64,
+    pub window_seconds: u32,
+    pub packets: u64,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_bytes: Option<u64>,
+    pub wire_bytes_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skb_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gso_skb_count: Option<u64>,
+    pub truncated: bool,
+    pub dropped: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_reason: Option<String>,
+    // ── v2 新增（恒出现 / 可选证据）──
+    pub traffic_role: String,
+    pub instigated_by: String,
+    pub initiated_direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_flags: Option<String>,
+}
+
+impl HostFlowV2Record {
+    /// 从 v1 记录 + 来源三字段 + 可选证据构造 v2（字段集只保留一份拷贝逻辑）。
+    ///
+    /// `record_schema` 先设为 `wist.host_flow/v2`；网卡全流量面由调用方覆写为
+    /// `wist.nic_flow/v2`。
+    pub fn from_v1(
+        record: HostFlowRecord,
+        traffic_role: &str,
+        instigated_by: &str,
+        initiated_direction: &str,
+        tcp_flags: Option<&str>,
+    ) -> Self {
+        Self {
+            record_schema: RECORD_SCHEMA_V2.to_string(),
+            source: record.source,
+            coverage: record.coverage,
+            capture: record.capture,
+            collector_instance_id: record.collector_instance_id,
+            host_id: record.host_id,
+            host_name: record.host_name,
+            kernel: record.kernel,
+            ifname: record.ifname,
+            ifindex: record.ifindex,
+            if_mac: record.if_mac,
+            local_addrs: record.local_addrs,
+            direction: record.direction,
+            protocol: record.protocol,
+            srcaddr: record.srcaddr,
+            dstaddr: record.dstaddr,
+            srcport: record.srcport,
+            dstport: record.dstport,
+            icmp_type: record.icmp_type,
+            icmp_code: record.icmp_code,
+            port_unavailable: record.port_unavailable,
+            start: record.start,
+            end: record.end,
+            window_seconds: record.window_seconds,
+            packets: record.packets,
+            bytes: record.bytes,
+            wire_bytes: record.wire_bytes,
+            wire_bytes_source: record.wire_bytes_source,
+            skb_count: record.skb_count,
+            gso_skb_count: record.gso_skb_count,
+            truncated: record.truncated,
+            dropped: record.dropped,
+            partial: record.partial,
+            partial_reason: record.partial_reason,
+            traffic_role: traffic_role.to_string(),
+            instigated_by: instigated_by.to_string(),
+            initiated_direction: initiated_direction.to_string(),
+            tcp_flags: tcp_flags.map(str::to_string),
+        }
+    }
+
+    /// 闭集与自洽性检查（与 `internal_flow::InternalFlowRecord::validate` 同口径）。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.record_schema != RECORD_SCHEMA_V2
+            && self.record_schema != crate::nic_flow::RECORD_SCHEMA_NIC_V2
+        {
+            return Err("unsupported_record_schema");
+        }
+        use crate::flow_origin as origin;
+        if !origin::TRAFFIC_ROLES.contains(&self.traffic_role.as_str()) {
+            return Err("invalid_traffic_role");
+        }
+        if !origin::INSTIGATED_BYS.contains(&self.instigated_by.as_str()) {
+            return Err("invalid_instigated_by");
+        }
+        if !origin::INITIATED_DIRECTIONS.contains(&self.initiated_direction.as_str()) {
+            return Err("invalid_initiated_direction");
+        }
+        if self.traffic_role != origin::TRAFFIC_ROLE_ENDPOINT
+            && self.instigated_by != origin::INSTIGATED_BY_UNKNOWN
+        {
+            return Err("instigated_by_requires_endpoint_role");
+        }
+        if let Some(flags) = self.tcp_flags.as_deref()
+            && !origin::TCP_FLAGS_EVIDENCE.contains(&flags)
+        {
+            return Err("invalid_tcp_flags");
+        }
+        if !DIRECTIONS.contains(&self.direction.as_str()) {
+            return Err("invalid_direction");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -488,5 +645,89 @@ mod tests {
         assert_eq!(parsed.direction, DIRECTION_OUT);
         assert_eq!(parsed.capture, CAPTURE_TC_EGRESS);
         assert_eq!(parsed.wire_bytes, None);
+    }
+
+    // ── v2 ──
+
+    fn v2_record() -> HostFlowV2Record {
+        HostFlowV2Record::from_v1(
+            full_record(),
+            crate::flow_origin::TRAFFIC_ROLE_ENDPOINT,
+            crate::flow_origin::INSTIGATED_BY_LOCAL,
+            crate::flow_origin::INITIATED_DIRECTION_OUT,
+            Some(crate::flow_origin::TCP_FLAGS_SYN),
+        )
+    }
+
+    #[test]
+    fn v2_adds_exactly_the_four_origin_fields() {
+        let keys = |value: serde_json::Value| -> BTreeSet<String> {
+            value.as_object().expect("object").keys().cloned().collect()
+        };
+        let v1 = keys(serde_json::to_value(full_record()).expect("v1 json"));
+        let v2 = keys(serde_json::to_value(v2_record()).expect("v2 json"));
+        let extra: BTreeSet<String> = v2.difference(&v1).cloned().collect();
+        assert_eq!(
+            extra,
+            [
+                "traffic_role",
+                "instigated_by",
+                "initiated_direction",
+                "tcp_flags"
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(v2.len(), v1.len() + 4);
+        assert_eq!(v2_record().record_schema, RECORD_SCHEMA_V2);
+        assert_ne!(RECORD_SCHEMA_V2, RECORD_SCHEMA_V1);
+    }
+
+    #[test]
+    fn v2_roundtrips_rejects_unknown_keys_and_validates_closed_sets() {
+        let record = v2_record();
+        assert_eq!(record.validate(), Ok(()));
+        let text = serde_json::to_string(&record).expect("serialize");
+        let back: HostFlowV2Record = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, record);
+
+        let mut value = serde_json::to_value(&record).expect("json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert("peer_id".to_string(), "peer-1".into());
+        assert!(serde_json::from_value::<HostFlowV2Record>(value).is_err());
+
+        let mut bad = record.clone();
+        bad.traffic_role = crate::flow_origin::TRAFFIC_ROLE_FORWARDED.to_string();
+        bad.instigated_by = crate::flow_origin::INSTIGATED_BY_LOCAL.to_string();
+        assert_eq!(bad.validate(), Err("instigated_by_requires_endpoint_role"));
+
+        let mut bad = record;
+        bad.traffic_role = "made_up".to_string();
+        assert_eq!(bad.validate(), Err("invalid_traffic_role"));
+    }
+
+    #[test]
+    fn v2_required_origin_fields_cannot_be_missing() {
+        let value = serde_json::to_value(v2_record()).expect("json");
+        for required in ["traffic_role", "instigated_by", "initiated_direction"] {
+            let mut broken = value.clone();
+            broken.as_object_mut().expect("object").remove(required);
+            assert!(
+                serde_json::from_value::<HostFlowV2Record>(broken).is_err(),
+                "缺 {required} 必须拒收"
+            );
+        }
+        // `tcp_flags` 是可选证据：缺了照样合法。
+        let mut optional = value;
+        optional
+            .as_object_mut()
+            .expect("object")
+            .remove("tcp_flags");
+        let parsed: HostFlowV2Record =
+            serde_json::from_value(optional).expect("parse without tcp_flags");
+        assert_eq!(parsed.tcp_flags, None);
     }
 }
