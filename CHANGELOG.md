@@ -3,6 +3,28 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.19.0] - 2026-12-17
+
+### 变更
+
+- **采集来源 `InternalFlow` 改名为 `WatchFlow`**：`CollectionSourceKind::InternalFlow`
+  → `CollectionSourceKind::WatchFlow`，`as_str()` / `EXECUTABLE_SOURCE_KINDS` /
+  `is_executable_source` 同步输出 `WatchFlow`；规则 target 语法不变
+  （`rule:<id>|cidr:<cidr>[|cidr:...][|port:<n>...][|iface:<name>]`）。
+  模块 `internal_flow_rule` → `watch_flow_rule`，类型/函数改名：
+  `WatchFlowCidr` / `WatchFlowTarget` / `WatchFlowTargetError` /
+  `parse_watch_flow_target`；常量改为 `MAX_WATCH_FLOW_CIDRS` /
+  `MAX_WATCH_FLOW_PORTS` / `WATCH_FLOW_RULE_ID_MAX_LEN`。
+- 记录 schema `wist.internal_flow/v1`、`InternalFlowRecord` 与查询面名称**保持不变**
+  （采集面命名与记录类型解耦）。
+
+### 兼容性
+
+- **破坏性**：`CollectionSourceKind::InternalFlow`、`internal_flow_rule` 模块及其
+  `InternalFlow*` 类型不再存在；消费方（agentd / gateway）需同步改名并升级到
+  本版本。尚未下发的旧授权若 `kind` 写的是 `InternalFlow`，平台侧需重新下发
+  `WatchFlow`。
+
 ## [0.18.2] - 2026-12-17
 
 ### 新增

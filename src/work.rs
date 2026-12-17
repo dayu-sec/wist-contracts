@@ -364,12 +364,12 @@ pub enum CollectionSourceKind {
     /// 内网关注流量：按平台下发的规则（CIDR/端口）采集内网到内网的会话级记录。
     ///
     /// 与 `HostFlow` / `InterfaceFlow` 并列的第三个采集面：
-    /// - `target` 是**一条规则**，语法与校验见 [`crate::internal_flow_rule::parse_internal_flow_target`]：
+    /// - `target` 是**一条规则**，语法与校验见 [`crate::watch_flow_rule::parse_watch_flow_target`]：
     ///   `rule:<id>|cidr:<cidr>[|cidr:...][|port:<n>...][|iface:<name>]`；
     /// - 记录 schema 是 `wist.internal_flow/v1`（会话级、带 `rule_id` 与来源判定），
     ///   不复用 `wist.host_flow/v1` / `wist.nic_flow/v1`（那两个是 `deny_unknown_fields` 的窗口记录）；
     /// - 未授权/未配置时行为与其他面一样：不采、不上送。
-    InternalFlow,
+    WatchFlow,
 }
 
 impl CollectionSourceKind {
@@ -386,7 +386,7 @@ impl CollectionSourceKind {
         Self::ContainerMetrics,
         Self::HostFlow,
         Self::InterfaceFlow,
-        Self::InternalFlow,
+        Self::WatchFlow,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -403,7 +403,7 @@ impl CollectionSourceKind {
             Self::ContainerMetrics => "ContainerMetrics",
             Self::HostFlow => "HostFlow",
             Self::InterfaceFlow => "InterfaceFlow",
-            Self::InternalFlow => "InternalFlow",
+            Self::WatchFlow => "WatchFlow",
         }
     }
 
@@ -463,9 +463,7 @@ impl CollectionSourceKind {
             }
             Self::KeyProcessMetrics => parse_key_process_target(target).is_ok(),
             Self::InterfaceFlow => parse_interface_flow_target(target).is_ok(),
-            Self::InternalFlow => {
-                crate::internal_flow_rule::parse_internal_flow_target(target).is_ok()
-            }
+            Self::WatchFlow => crate::watch_flow_rule::parse_watch_flow_target(target).is_ok(),
             _ => true,
         }
     }
@@ -491,8 +489,8 @@ impl CollectionSourceKind {
     }
 }
 
-pub use crate::internal_flow_rule::{
-    InternalFlowCidr, InternalFlowTarget, InternalFlowTargetError, parse_internal_flow_target,
+pub use crate::watch_flow_rule::{
+    WatchFlowCidr, WatchFlowTarget, WatchFlowTargetError, parse_watch_flow_target,
 };
 
 /// 网卡名的上限：`IFNAMSIZ - 1`（内核建不出更长的 netdev，这里就拒）。
@@ -1142,7 +1140,7 @@ pub const EXECUTABLE_SOURCE_KINDS: &[&str] = &[
     // 主机侧指标：采哪些进程 / 容器是**本机事实**，平台指定不出来。
     "KeyProcessMetrics",
     "ContainerMetrics",
-    "InternalFlow",
+    "WatchFlow",
 ];
 
 /// 目标里有没有通配元字符 —— 有就说明它不是**显式单路径**。
@@ -1401,7 +1399,7 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         // 与 `HostFlow` 同一个先例：kind 与可执行性一起上线（采集器已接）。
         "InterfaceFlow" => CollectionSourceKind::InterfaceFlow.accepts_target(target),
         // 内网关注：target 是一条可校验规则（`rule:<id>|cidr:<cidr>...`）。
-        "InternalFlow" => CollectionSourceKind::InternalFlow.accepts_target(target),
+        "WatchFlow" => CollectionSourceKind::WatchFlow.accepts_target(target),
         _ => false,
     }
 }
@@ -1593,18 +1591,15 @@ mod tests {
         assert!(!is_executable_source("InterfaceFlow", ""));
         assert!(!is_executable_source("InterfaceFlow", "wt0"));
         // 内网关注：规则必须可解析（rule + 至少一个 cidr）。
+        assert!(is_executable_source("WatchFlow", "rule:r1|cidr:10.0.0.0/8"));
         assert!(is_executable_source(
-            "InternalFlow",
-            "rule:r1|cidr:10.0.0.0/8"
-        ));
-        assert!(is_executable_source(
-            "InternalFlow",
+            "WatchFlow",
             "rule:r1|cidr:10.0.0.0/8|port:22|iface:eth0"
         ));
-        assert!(!is_executable_source("InternalFlow", "auto"));
-        assert!(!is_executable_source("InternalFlow", ""));
-        assert!(!is_executable_source("InternalFlow", "rule:r1"));
-        assert!(!is_executable_source("InternalFlow", "cidr:10.0.0.0/8"));
+        assert!(!is_executable_source("WatchFlow", "auto"));
+        assert!(!is_executable_source("WatchFlow", ""));
+        assert!(!is_executable_source("WatchFlow", "rule:r1"));
+        assert!(!is_executable_source("WatchFlow", "cidr:10.0.0.0/8"));
     }
 
     #[test]
@@ -1645,7 +1640,7 @@ mod tests {
                 "MetricInterval" => "15s",
                 "KeyProcessMetrics" => "exe:kafka",
                 "InterfaceFlow" => "iface:wt0",
-                "InternalFlow" => "rule:r1|cidr:10.0.0.0/8",
+                "WatchFlow" => "rule:r1|cidr:10.0.0.0/8",
                 _ => "auto",
             }
         }
@@ -2699,7 +2694,7 @@ mod tests {
     /// 内网关注不是 `auto` 型：`target` 必须是一条可解析规则，不能拿 `auto` 蒙混。
     #[test]
     fn internal_flow_requires_a_parsable_rule_target() {
-        let kind = CollectionSourceKind::InternalFlow;
+        let kind = CollectionSourceKind::WatchFlow;
         assert!(!kind.auto_target_only());
         assert_eq!(kind.metric_domain(), None);
         assert!(kind.accepts_target("rule:r|cidr:10.0.0.0/8"));
@@ -2710,10 +2705,10 @@ mod tests {
         assert!(!kind.accepts_target("cidr:10.0.0.0/8"));
         // 可派发与可执行同一个判定（没有 `platform` 占位形态）。
         assert!(is_dispatchable_source(
-            "InternalFlow",
+            "WatchFlow",
             "rule:r|cidr:10.0.0.0/8"
         ));
-        assert!(!is_dispatchable_source("InternalFlow", "platform"));
+        assert!(!is_dispatchable_source("WatchFlow", "platform"));
         // 别的采集面不会接受规则语法。
         assert!(!CollectionSourceKind::HostFlow.accepts_target("rule:r|cidr:10.0.0.0/8"));
         assert!(!CollectionSourceKind::InterfaceFlow.accepts_target("rule:r|cidr:10.0.0.0/8"));
@@ -2722,24 +2717,24 @@ mod tests {
     #[test]
     fn internal_flow_error_messages_say_what_to_fix() {
         let errors = [
-            crate::internal_flow_rule::InternalFlowTargetError::Empty,
-            crate::internal_flow_rule::InternalFlowTargetError::EmptyItem,
-            crate::internal_flow_rule::InternalFlowTargetError::MalformedItem,
-            crate::internal_flow_rule::InternalFlowTargetError::UnknownItem,
-            crate::internal_flow_rule::InternalFlowTargetError::MissingRule,
-            crate::internal_flow_rule::InternalFlowTargetError::DuplicateRule,
-            crate::internal_flow_rule::InternalFlowTargetError::DuplicateIface,
-            crate::internal_flow_rule::InternalFlowTargetError::InvalidRuleId,
-            crate::internal_flow_rule::InternalFlowTargetError::InvalidCidr,
-            crate::internal_flow_rule::InternalFlowTargetError::CidrHostBitsSet,
-            crate::internal_flow_rule::InternalFlowTargetError::DuplicateCidr,
-            crate::internal_flow_rule::InternalFlowTargetError::TooManyCidrs,
-            crate::internal_flow_rule::InternalFlowTargetError::MissingCidr,
-            crate::internal_flow_rule::InternalFlowTargetError::InvalidPort,
-            crate::internal_flow_rule::InternalFlowTargetError::DuplicatePort,
-            crate::internal_flow_rule::InternalFlowTargetError::TooManyPorts,
-            crate::internal_flow_rule::InternalFlowTargetError::InvalidIfname,
-            crate::internal_flow_rule::InternalFlowTargetError::ContainsWhitespace,
+            crate::watch_flow_rule::WatchFlowTargetError::Empty,
+            crate::watch_flow_rule::WatchFlowTargetError::EmptyItem,
+            crate::watch_flow_rule::WatchFlowTargetError::MalformedItem,
+            crate::watch_flow_rule::WatchFlowTargetError::UnknownItem,
+            crate::watch_flow_rule::WatchFlowTargetError::MissingRule,
+            crate::watch_flow_rule::WatchFlowTargetError::DuplicateRule,
+            crate::watch_flow_rule::WatchFlowTargetError::DuplicateIface,
+            crate::watch_flow_rule::WatchFlowTargetError::InvalidRuleId,
+            crate::watch_flow_rule::WatchFlowTargetError::InvalidCidr,
+            crate::watch_flow_rule::WatchFlowTargetError::CidrHostBitsSet,
+            crate::watch_flow_rule::WatchFlowTargetError::DuplicateCidr,
+            crate::watch_flow_rule::WatchFlowTargetError::TooManyCidrs,
+            crate::watch_flow_rule::WatchFlowTargetError::MissingCidr,
+            crate::watch_flow_rule::WatchFlowTargetError::InvalidPort,
+            crate::watch_flow_rule::WatchFlowTargetError::DuplicatePort,
+            crate::watch_flow_rule::WatchFlowTargetError::TooManyPorts,
+            crate::watch_flow_rule::WatchFlowTargetError::InvalidIfname,
+            crate::watch_flow_rule::WatchFlowTargetError::ContainsWhitespace,
         ];
         for err in errors {
             let text = err.as_message();

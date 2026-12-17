@@ -17,11 +17,11 @@ pub mod flow_origin;
 pub mod host_flow;
 pub mod ingest;
 pub mod internal_flow;
-pub mod internal_flow_rule;
 pub mod key_service;
 pub mod local_work;
 pub mod nic_flow;
 pub mod telemetry_record;
+pub mod watch_flow_rule;
 pub mod work;
 
 pub const API_VERSION_V1: &str = "v1";

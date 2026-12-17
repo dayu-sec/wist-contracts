@@ -1,4 +1,4 @@
-//! 内网关注规则（`InternalFlow` 来源的 `target`）：语法、校验与匹配口径。
+//! 内网关注规则（`WatchFlow` 来源的 `target`）：语法、校验与匹配口径。
 //!
 //! 与 `InterfaceFlow` 的 `iface:<name>` 同一风格：`target` 是一串 `key:value` 项，
 //! 用 `|` 分隔。一个 target 就是**一条规则**（稳定 `rule_id` + 关注网段 + 可选端口/网卡）：
@@ -20,11 +20,11 @@
 use std::net::IpAddr;
 
 /// 一条规则最多关注多少个 CIDR。
-pub const MAX_INTERNAL_FLOW_CIDRS: usize = 64;
+pub const MAX_WATCH_FLOW_CIDRS: usize = 64;
 /// 一条规则最多关注多少个端口。
-pub const MAX_INTERNAL_FLOW_PORTS: usize = 64;
+pub const MAX_WATCH_FLOW_PORTS: usize = 64;
 /// `rule_id` 的最大长度。
-pub const INTERNAL_FLOW_RULE_ID_MAX_LEN: usize = 64;
+pub const WATCH_FLOW_RULE_ID_MAX_LEN: usize = 64;
 
 const ITEM_RULE: &str = "rule";
 const ITEM_CIDR: &str = "cidr";
@@ -33,12 +33,12 @@ const ITEM_IFACE: &str = "iface";
 
 /// 一个 IPv4/IPv6 CIDR（已校验：主机位必须为 0）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InternalFlowCidr {
+pub struct WatchFlowCidr {
     pub addr: IpAddr,
     pub prefix_len: u8,
 }
 
-impl InternalFlowCidr {
+impl WatchFlowCidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -72,14 +72,14 @@ fn v6_mask(prefix_len: u8) -> u128 {
 
 /// 解析后的内网关注规则。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InternalFlowTarget {
+pub struct WatchFlowTarget {
     pub rule_id: String,
-    pub cidrs: Vec<InternalFlowCidr>,
+    pub cidrs: Vec<WatchFlowCidr>,
     pub ports: Vec<u16>,
     pub ifname: Option<String>,
 }
 
-impl InternalFlowTarget {
+impl WatchFlowTarget {
     /// 这个包是否命中本规则（口径见模块文档）。
     pub fn matches(
         &self,
@@ -105,9 +105,9 @@ impl InternalFlowTarget {
     }
 }
 
-/// [`parse_internal_flow_target`] 的失败原因。
+/// [`parse_watch_flow_target`] 的失败原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InternalFlowTargetError {
+pub enum WatchFlowTargetError {
     Empty,
     EmptyItem,
     MalformedItem,
@@ -128,17 +128,17 @@ pub enum InternalFlowTargetError {
     ContainsWhitespace,
 }
 
-impl InternalFlowTargetError {
+impl WatchFlowTargetError {
     /// 面向下发方的修复建议。
     pub const fn as_message(self) -> &'static str {
         match self {
-            Self::Empty => "target is empty: InternalFlow needs `rule:<id>|cidr:<cidr>`",
+            Self::Empty => "target is empty: WatchFlow needs `rule:<id>|cidr:<cidr>`",
             Self::EmptyItem => "target contains an empty `|` item",
             Self::MalformedItem => "each item must look like `key:value`",
             Self::UnknownItem => "unknown item: only `rule`, `cidr`, `port`, `iface` are supported",
-            Self::MissingRule => "InternalFlow target requires `rule:<id>`",
-            Self::DuplicateRule => "InternalFlow target has more than one `rule:` item",
-            Self::DuplicateIface => "InternalFlow target has more than one `iface:` item",
+            Self::MissingRule => "WatchFlow target requires `rule:<id>`",
+            Self::DuplicateRule => "WatchFlow target has more than one `rule:` item",
+            Self::DuplicateIface => "WatchFlow target has more than one `iface:` item",
             Self::InvalidRuleId => {
                 "rule id must be 1..=64 chars of ASCII alphanumerics, `_`, `-`, `.`"
             }
@@ -148,7 +148,7 @@ impl InternalFlowTargetError {
             Self::CidrHostBitsSet => "CIDR has host bits set; write the network address",
             Self::DuplicateCidr => "duplicate `cidr:` item",
             Self::TooManyCidrs => "too many `cidr:` items (max 64)",
-            Self::MissingCidr => "InternalFlow target requires at least one `cidr:<cidr>`",
+            Self::MissingCidr => "WatchFlow target requires at least one `cidr:<cidr>`",
             Self::InvalidPort => "`port:` must be an integer in 1..=65535",
             Self::DuplicatePort => "duplicate `port:` item",
             Self::TooManyPorts => "too many `port:` items (max 64)",
@@ -161,83 +161,81 @@ impl InternalFlowTargetError {
     }
 }
 
-/// 解析 [`crate::work::CollectionSourceKind::InternalFlow`] 的 target。
-pub fn parse_internal_flow_target(
-    target: &str,
-) -> Result<InternalFlowTarget, InternalFlowTargetError> {
+/// 解析 [`crate::work::CollectionSourceKind::WatchFlow`] 的 target。
+pub fn parse_watch_flow_target(target: &str) -> Result<WatchFlowTarget, WatchFlowTargetError> {
     let target = target.trim();
     if target.is_empty() {
-        return Err(InternalFlowTargetError::Empty);
+        return Err(WatchFlowTargetError::Empty);
     }
     if target.chars().any(char::is_whitespace) {
-        return Err(InternalFlowTargetError::ContainsWhitespace);
+        return Err(WatchFlowTargetError::ContainsWhitespace);
     }
 
     let mut rule_id: Option<String> = None;
-    let mut cidrs: Vec<InternalFlowCidr> = Vec::new();
+    let mut cidrs: Vec<WatchFlowCidr> = Vec::new();
     let mut ports: Vec<u16> = Vec::new();
     let mut ifname: Option<String> = None;
 
     for item in target.split('|') {
         if item.is_empty() {
-            return Err(InternalFlowTargetError::EmptyItem);
+            return Err(WatchFlowTargetError::EmptyItem);
         }
         let Some((key, value)) = item.split_once(':') else {
-            return Err(InternalFlowTargetError::MalformedItem);
+            return Err(WatchFlowTargetError::MalformedItem);
         };
         match key {
             ITEM_RULE => {
                 if rule_id.is_some() {
-                    return Err(InternalFlowTargetError::DuplicateRule);
+                    return Err(WatchFlowTargetError::DuplicateRule);
                 }
                 if !is_valid_rule_id(value) {
-                    return Err(InternalFlowTargetError::InvalidRuleId);
+                    return Err(WatchFlowTargetError::InvalidRuleId);
                 }
                 rule_id = Some(value.to_string());
             }
             ITEM_CIDR => {
                 let cidr = parse_cidr(value)?;
                 if cidrs.contains(&cidr) {
-                    return Err(InternalFlowTargetError::DuplicateCidr);
+                    return Err(WatchFlowTargetError::DuplicateCidr);
                 }
-                if cidrs.len() >= MAX_INTERNAL_FLOW_CIDRS {
-                    return Err(InternalFlowTargetError::TooManyCidrs);
+                if cidrs.len() >= MAX_WATCH_FLOW_CIDRS {
+                    return Err(WatchFlowTargetError::TooManyCidrs);
                 }
                 cidrs.push(cidr);
             }
             ITEM_PORT => {
                 let port: u16 = value
                     .parse()
-                    .map_err(|_| InternalFlowTargetError::InvalidPort)?;
+                    .map_err(|_| WatchFlowTargetError::InvalidPort)?;
                 if port == 0 {
-                    return Err(InternalFlowTargetError::InvalidPort);
+                    return Err(WatchFlowTargetError::InvalidPort);
                 }
                 if ports.contains(&port) {
-                    return Err(InternalFlowTargetError::DuplicatePort);
+                    return Err(WatchFlowTargetError::DuplicatePort);
                 }
-                if ports.len() >= MAX_INTERNAL_FLOW_PORTS {
-                    return Err(InternalFlowTargetError::TooManyPorts);
+                if ports.len() >= MAX_WATCH_FLOW_PORTS {
+                    return Err(WatchFlowTargetError::TooManyPorts);
                 }
                 ports.push(port);
             }
             ITEM_IFACE => {
                 if ifname.is_some() {
-                    return Err(InternalFlowTargetError::DuplicateIface);
+                    return Err(WatchFlowTargetError::DuplicateIface);
                 }
                 if !is_valid_ifname(value) {
-                    return Err(InternalFlowTargetError::InvalidIfname);
+                    return Err(WatchFlowTargetError::InvalidIfname);
                 }
                 ifname = Some(value.to_string());
             }
-            _ => return Err(InternalFlowTargetError::UnknownItem),
+            _ => return Err(WatchFlowTargetError::UnknownItem),
         }
     }
 
-    let rule_id = rule_id.ok_or(InternalFlowTargetError::MissingRule)?;
+    let rule_id = rule_id.ok_or(WatchFlowTargetError::MissingRule)?;
     if cidrs.is_empty() {
-        return Err(InternalFlowTargetError::MissingCidr);
+        return Err(WatchFlowTargetError::MissingCidr);
     }
-    Ok(InternalFlowTarget {
+    Ok(WatchFlowTarget {
         rule_id,
         cidrs,
         ports,
@@ -247,7 +245,7 @@ pub fn parse_internal_flow_target(
 
 fn is_valid_rule_id(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= INTERNAL_FLOW_RULE_ID_MAX_LEN
+        && value.len() <= WATCH_FLOW_RULE_ID_MAX_LEN
         && value
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
@@ -262,37 +260,37 @@ fn is_valid_ifname(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@'))
 }
 
-fn parse_cidr(value: &str) -> Result<InternalFlowCidr, InternalFlowTargetError> {
+fn parse_cidr(value: &str) -> Result<WatchFlowCidr, WatchFlowTargetError> {
     let Some((addr_text, prefix_text)) = value.split_once('/') else {
-        return Err(InternalFlowTargetError::InvalidCidr);
+        return Err(WatchFlowTargetError::InvalidCidr);
     };
     let addr: IpAddr = addr_text
         .parse()
-        .map_err(|_| InternalFlowTargetError::InvalidCidr)?;
+        .map_err(|_| WatchFlowTargetError::InvalidCidr)?;
     let prefix_len: u8 = prefix_text
         .parse()
-        .map_err(|_| InternalFlowTargetError::InvalidCidr)?;
+        .map_err(|_| WatchFlowTargetError::InvalidCidr)?;
     match addr {
         IpAddr::V4(v4) => {
             if prefix_len > 32 {
-                return Err(InternalFlowTargetError::InvalidCidr);
+                return Err(WatchFlowTargetError::InvalidCidr);
             }
             let mask = v4_mask(prefix_len);
             if u32::from(v4) & !mask != 0 {
-                return Err(InternalFlowTargetError::CidrHostBitsSet);
+                return Err(WatchFlowTargetError::CidrHostBitsSet);
             }
         }
         IpAddr::V6(v6) => {
             if prefix_len > 128 {
-                return Err(InternalFlowTargetError::InvalidCidr);
+                return Err(WatchFlowTargetError::InvalidCidr);
             }
             let mask = v6_mask(prefix_len);
             if u128::from(v6) & !mask != 0 {
-                return Err(InternalFlowTargetError::CidrHostBitsSet);
+                return Err(WatchFlowTargetError::CidrHostBitsSet);
             }
         }
     }
-    Ok(InternalFlowCidr { addr, prefix_len })
+    Ok(WatchFlowCidr { addr, prefix_len })
 }
 
 #[cfg(test)]
@@ -306,7 +304,7 @@ mod tests {
 
     #[test]
     fn parses_a_full_rule_and_normalizes_optional_parts() {
-        let rule = parse_internal_flow_target(
+        let rule = parse_watch_flow_target(
             "rule:internal-watch|cidr:10.0.0.0/8|cidr:fd00::/8|port:22|port:445|iface:eth0",
         )
         .expect("parse");
@@ -314,11 +312,11 @@ mod tests {
         assert_eq!(
             rule.cidrs,
             vec![
-                InternalFlowCidr {
+                WatchFlowCidr {
                     addr: v4("10.0.0.0"),
                     prefix_len: 8
                 },
-                InternalFlowCidr {
+                WatchFlowCidr {
                     addr: IpAddr::V6("fd00::".parse::<Ipv6Addr>().expect("v6")),
                     prefix_len: 8
                 },
@@ -327,7 +325,7 @@ mod tests {
         assert_eq!(rule.ports, vec![22, 445]);
         assert_eq!(rule.ifname.as_deref(), Some("eth0"));
 
-        let minimal = parse_internal_flow_target("cidr:192.168.0.0/16|rule:r1").expect("parse");
+        let minimal = parse_watch_flow_target("cidr:192.168.0.0/16|rule:r1").expect("parse");
         assert!(minimal.ports.is_empty());
         assert_eq!(minimal.ifname, None);
     }
@@ -335,81 +333,70 @@ mod tests {
     #[test]
     fn rejects_malformed_targets_with_a_stable_error() {
         let cases = [
-            ("", InternalFlowTargetError::Empty),
-            (
-                "rule:r|cidr:10.0.0.0/8|",
-                InternalFlowTargetError::EmptyItem,
-            ),
+            ("", WatchFlowTargetError::Empty),
+            ("rule:r|cidr:10.0.0.0/8|", WatchFlowTargetError::EmptyItem),
             (
                 "rule:r|cidr:10.0.0.0/8|oops",
-                InternalFlowTargetError::MalformedItem,
+                WatchFlowTargetError::MalformedItem,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|bogus:1",
-                InternalFlowTargetError::UnknownItem,
+                WatchFlowTargetError::UnknownItem,
             ),
-            ("cidr:10.0.0.0/8", InternalFlowTargetError::MissingRule),
+            ("cidr:10.0.0.0/8", WatchFlowTargetError::MissingRule),
             (
                 "rule:a|rule:b|cidr:10.0.0.0/8",
-                InternalFlowTargetError::DuplicateRule,
+                WatchFlowTargetError::DuplicateRule,
             ),
-            ("rule:r", InternalFlowTargetError::MissingCidr),
+            ("rule:r", WatchFlowTargetError::MissingCidr),
             (
                 "rule:r|cidr:10.0.0.1/8",
-                InternalFlowTargetError::CidrHostBitsSet,
+                WatchFlowTargetError::CidrHostBitsSet,
             ),
-            (
-                "rule:r|cidr:10.0.0.0/33",
-                InternalFlowTargetError::InvalidCidr,
-            ),
-            ("rule:r|cidr:10.0.0.0", InternalFlowTargetError::InvalidCidr),
+            ("rule:r|cidr:10.0.0.0/33", WatchFlowTargetError::InvalidCidr),
+            ("rule:r|cidr:10.0.0.0", WatchFlowTargetError::InvalidCidr),
             (
                 "rule:r|cidr:10.0.0.0/8|cidr:10.0.0.0/8",
-                InternalFlowTargetError::DuplicateCidr,
+                WatchFlowTargetError::DuplicateCidr,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|port:0",
-                InternalFlowTargetError::InvalidPort,
+                WatchFlowTargetError::InvalidPort,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|port:70000",
-                InternalFlowTargetError::InvalidPort,
+                WatchFlowTargetError::InvalidPort,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|port:22|port:22",
-                InternalFlowTargetError::DuplicatePort,
+                WatchFlowTargetError::DuplicatePort,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|iface:auto",
-                InternalFlowTargetError::InvalidIfname,
+                WatchFlowTargetError::InvalidIfname,
             ),
             (
                 "rule:r|cidr:10.0.0.0/8|iface:eth0|iface:eth1",
-                InternalFlowTargetError::DuplicateIface,
+                WatchFlowTargetError::DuplicateIface,
             ),
             (
                 " rule:r | cidr:10.0.0.0/8",
-                InternalFlowTargetError::ContainsWhitespace,
+                WatchFlowTargetError::ContainsWhitespace,
             ),
             (
                 "rule:bad/id|cidr:10.0.0.0/8",
-                InternalFlowTargetError::InvalidRuleId,
+                WatchFlowTargetError::InvalidRuleId,
             ),
         ];
         for (target, expected) in cases {
-            assert_eq!(
-                parse_internal_flow_target(target),
-                Err(expected),
-                "{target:?}"
-            );
+            assert_eq!(parse_watch_flow_target(target), Err(expected), "{target:?}");
         }
     }
 
     #[test]
     fn cidr_and_port_matching_is_direction_independent_and_either_side() {
-        let rule =
-            parse_internal_flow_target("rule:r|cidr:10.0.0.0/8|cidr:fd00::/8|port:22|port:445")
-                .expect("parse");
+        let rule = parse_watch_flow_target("rule:r|cidr:10.0.0.0/8|cidr:fd00::/8|port:22|port:445")
+            .expect("parse");
         // 本机主动连内网目标：dst 命中 CIDR、dst_port 命中白名单。
         assert!(rule.matches(v4("192.168.1.5"), v4("10.0.0.20"), Some(50123), Some(22)));
         // 反方向回包：src 命中 CIDR、src_port 命中白名单。
@@ -425,19 +412,19 @@ mod tests {
         assert!(!rule.matches(v4("10.0.0.1"), v4("10.0.0.2"), None, None));
 
         // 没配端口 = 不按端口筛（含 ICMP）。
-        let no_ports = parse_internal_flow_target("rule:r|cidr:10.0.0.0/8").expect("parse");
+        let no_ports = parse_watch_flow_target("rule:r|cidr:10.0.0.0/8").expect("parse");
         assert!(no_ports.matches(v4("10.0.0.1"), v4("10.0.0.2"), None, None));
         assert!(no_ports.matches(v4("10.0.0.1"), v4("10.0.0.2"), Some(1), Some(2)));
     }
 
     #[test]
     fn prefix_zero_and_full_prefix_boundaries_are_handled() {
-        let any4 = parse_internal_flow_target("rule:r|cidr:0.0.0.0/0").expect("parse");
+        let any4 = parse_watch_flow_target("rule:r|cidr:0.0.0.0/0").expect("parse");
         assert!(any4.matches(v4("1.2.3.4"), v4("5.6.7.8"), None, None));
-        let host = parse_internal_flow_target("rule:r|cidr:10.1.2.3/32").expect("parse");
+        let host = parse_watch_flow_target("rule:r|cidr:10.1.2.3/32").expect("parse");
         assert!(host.matches(v4("10.1.2.3"), v4("10.1.2.4"), None, None));
         assert!(!host.matches(v4("10.1.2.4"), v4("10.1.2.5"), None, None));
-        let any6 = parse_internal_flow_target("rule:r|cidr:::/0").expect("parse");
+        let any6 = parse_watch_flow_target("rule:r|cidr:::/0").expect("parse");
         let a = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().expect("v6"));
         let b = IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().expect("v6"));
         assert!(any6.matches(a, b, None, None));
