@@ -158,7 +158,7 @@ pub struct CapabilityLimits {
 #[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Contract")]
 #[serde(deny_unknown_fields)]
 pub struct InvestigationCapabilities {
-    /// 本机真的实现的调查面 id（**与 agentd 的 `investigate::TOPICS` 同源**，目前是 `disk` 与 `load`）。
+    /// 本机真的实现的调查题面 id（**与 `wist_contracts::investigation::INVESTIGATION_TOPICS` 同源**）。
     ///
     /// 这里故意**不**内置一份题目清单：agentd 加一题就该自动多一项，网关按本字段 ∩
     /// 自己的允许集决定“给不给你看这道题”。
@@ -169,6 +169,38 @@ pub struct InvestigationCapabilities {
     /// 为什么必须单独一轴：同一个面在非 root 下**能跑但答不全** —— `disk` 扫不到
     /// `/var/lib/docker`、`/root`，报告会如实标 `unreadable`。网关用这个值在界面上区分
     /// 「完整答案」与「部分答案」，而不是让人对着一份残缺证据下结论。
+    #[serde(default)]
+    pub privileged: bool,
+}
+
+/// 迁出通道的能力桶：`diagnose` → 自检通道（固定检查集）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Contract")]
+#[serde(deny_unknown_fields)]
+pub struct SelfCheckCapabilities {
+    #[serde(default)]
+    pub supported: bool,
+}
+
+/// 迁出通道的能力桶：`flow-watch` → 限时观测通道（WatchFlow）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Contract")]
+#[serde(deny_unknown_fields)]
+pub struct WatchFlowCapabilities {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+/// 迁出通道的能力桶：`process` → 事实抽取通道（ExtendedFact）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Contract")]
+#[serde(deny_unknown_fields)]
+pub struct FactExtractionCapabilities {
+    /// 本机能产出的事实种类（首期 `process`）。
+    #[serde(default)]
+    pub fact_kinds: Vec<String>,
     #[serde(default)]
     pub privileged: bool,
 }
@@ -249,6 +281,31 @@ mod tests {
             serde_json::from_str::<InvestigationCapabilities>(r#"{"surface":[]}"#).is_err(),
             "typos must fail loudly"
         );
+    }
+
+    #[test]
+    fn migrated_channel_capabilities_are_additive_and_strict() {
+        let self_check: SelfCheckCapabilities =
+            serde_json::from_str(r#"{"supported":true}"#).expect("decode self check");
+        assert!(self_check.supported);
+        assert!(!SelfCheckCapabilities::default().supported);
+
+        let watch: WatchFlowCapabilities =
+            serde_json::from_str(r#"{"supported":true,"platforms":["linux"]}"#)
+                .expect("decode watch flow");
+        assert!(watch.supported);
+        assert_eq!(watch.platforms, vec!["linux"]);
+
+        let facts: FactExtractionCapabilities =
+            serde_json::from_str(r#"{"fact_kinds":["process"],"privileged":true}"#)
+                .expect("decode fact extraction");
+        assert_eq!(facts.fact_kinds, vec!["process"]);
+        assert!(facts.privileged);
+
+        assert!(serde_json::from_str::<SelfCheckCapabilities>(r#"{"nope":1}"#).is_err());
+
+        assert!(serde_json::from_str::<WatchFlowCapabilities>(r#"{"enabled":true}"#).is_err());
+        assert!(serde_json::from_str::<FactExtractionCapabilities>(r#"{"fact_kind":[]}"#).is_err());
     }
 
     #[test]

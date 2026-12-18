@@ -2,9 +2,11 @@
 
 pub mod action_plan;
 pub mod action_result;
+pub mod agent_channel;
 pub mod agent_state;
 pub mod agent_uplink;
 pub mod capability_report;
+pub mod command_id;
 pub mod credential;
 pub mod discovery;
 pub mod discovery_policy;
@@ -17,6 +19,7 @@ pub mod flow_origin;
 pub mod host_flow;
 pub mod ingest;
 pub mod internal_flow;
+pub mod investigation;
 pub mod key_service;
 pub mod local_work;
 pub mod nic_flow;

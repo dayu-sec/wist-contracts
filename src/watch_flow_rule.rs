@@ -129,34 +129,29 @@ pub enum WatchFlowTargetError {
 }
 
 impl WatchFlowTargetError {
-    /// 面向下发方的修复建议。
+    /// 面向下发方的修复建议（与 `agent_channel` 共享校验同一份中文文案）。
     pub const fn as_message(self) -> &'static str {
         match self {
-            Self::Empty => "target is empty: WatchFlow needs `rule:<id>|cidr:<cidr>`",
-            Self::EmptyItem => "target contains an empty `|` item",
-            Self::MalformedItem => "each item must look like `key:value`",
-            Self::UnknownItem => "unknown item: only `rule`, `cidr`, `port`, `iface` are supported",
-            Self::MissingRule => "WatchFlow target requires `rule:<id>`",
-            Self::DuplicateRule => "WatchFlow target has more than one `rule:` item",
-            Self::DuplicateIface => "WatchFlow target has more than one `iface:` item",
-            Self::InvalidRuleId => {
-                "rule id must be 1..=64 chars of ASCII alphanumerics, `_`, `-`, `.`"
-            }
-            Self::InvalidCidr => {
-                "`cidr:` needs an IPv4/IPv6 CIDR with an explicit prefix (e.g. 10.0.0.0/8)"
-            }
-            Self::CidrHostBitsSet => "CIDR has host bits set; write the network address",
-            Self::DuplicateCidr => "duplicate `cidr:` item",
-            Self::TooManyCidrs => "too many `cidr:` items (max 64)",
-            Self::MissingCidr => "WatchFlow target requires at least one `cidr:<cidr>`",
-            Self::InvalidPort => "`port:` must be an integer in 1..=65535",
-            Self::DuplicatePort => "duplicate `port:` item",
-            Self::TooManyPorts => "too many `port:` items (max 64)",
+            Self::Empty => "规则为空：WatchFlow 需要 `rule:<id>|cidr:<cidr>`",
+            Self::EmptyItem => "规则里包含空的 `|` 项",
+            Self::MalformedItem => "每项必须是 `key:value` 形式",
+            Self::UnknownItem => "未知项：只支持 `rule`、`cidr`、`port`、`iface`",
+            Self::MissingRule => "WatchFlow 规则缺少 `rule:<id>`",
+            Self::DuplicateRule => "`rule:` 项只能有一个",
+            Self::DuplicateIface => "`iface:` 项只能有一个",
+            Self::InvalidRuleId => "rule_id 必须是 1..=64 个 ASCII 字母数字或 `_` / `-` / `.`",
+            Self::InvalidCidr => "`cidr:` 必须是带前缀长度的 IPv4/IPv6 CIDR（如 10.0.0.0/8）",
+            Self::CidrHostBitsSet => "CIDR 带主机位：请写成网络地址",
+            Self::DuplicateCidr => "`cidr:` 项重复",
+            Self::TooManyCidrs => "`cidr:` 项过多（最多 64 个）",
+            Self::MissingCidr => "WatchFlow 规则至少需要一个 `cidr:<cidr>`",
+            Self::InvalidPort => "`port:` 必须是 1..=65535 的整数",
+            Self::DuplicatePort => "`port:` 项重复",
+            Self::TooManyPorts => "`port:` 项过多（最多 64 个）",
             Self::InvalidIfname => {
-                "interface name must be 1..=15 chars of ASCII alphanumerics, `_`, `-`, `.`, `@` \
-                 (not `auto`)"
+                "网卡名必须是 1..=15 个 ASCII 字母数字或 `_` / `-` / `.` / `@`（不能是 `auto`）"
             }
-            Self::ContainsWhitespace => "target must not contain whitespace",
+            Self::ContainsWhitespace => "规则不能包含空白字符",
         }
     }
 }

@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.0] - 2026-12-18
+
+### 新增
+
+- **调查题面注册表**（`investigation`）：7 个 `EvidenceTable` 题面（`disk` / `load` /
+  `accounts` / `persistence` / `exposure` / `logins` / `telemetry-health`）的元数据、
+  参数校验（按题强类型，拒绝跨题/未知参数）、参数边界常量与 `on_busy` 闭集；
+  报告敏感度词表与兼容字段。
+- **迁出通道契约**（`agent_channel`）：自检 / 限时观测 / 事实抽取的 kind 映射、
+  参数校验与 `WatchFlowParams` / `FactExtractParams` 类型。
+- **能力上报加性字段**：`SelfCheckCapabilities` / `WatchFlowCapabilities` /
+  `FactExtractionCapabilities`。
+- **`command_id` 公共校验**：命令 id 长度与字符集统一口径。
+
+### 变更
+
+- `WatchFlowTargetError::as_message` 统一为中文可读文案（与迁出通道校验一致）。
+
 ## [0.19.0] - 2026-12-17
 
 ### 变更
