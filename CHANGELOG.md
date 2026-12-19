@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.22.0] - 2026-12-19
+
+### 新增
+
+- **采集正交化 P1/P2 契约补强**：
+  - `SelectionUnitOrigin` 与 `SelectionBasis.selected_unit_origins`（D8 选中来源审计；
+    旧快照缺省为空列表，序列化时空列表省略）。
+  - 执行形态闭集 `execution_shape` 与目标寻址模式闭集 `target_mode`，并由
+    `CollectionSourceKind::execution_shape()` / `target_mode()` 派生（D2）。
+  - 来源参数 schema：`SourceParamKind` / `SourceParamSpec` / `source_param_schema(kind)`
+    与 `CollectionSourceKind::param_schema()`，与 `WorkSpecSourceV2` 的 kind-tagged 字段对应（D2）。
+- `EXECUTABLE_SOURCE_KINDS` 补齐 `InterfaceFlow`，与 `is_executable_source` 的可执行判据一致。
+
+### 兼容性
+
+- 均为加性字段/常量/函数；旧 JSON 缺少 `selected_unit_origins` 可正常解析，
+  `SelectionBasis.validate()` 仅校验已提供的 origin 条目。
+
 ## [0.21.0] - 2026-12-19
 
 ### 新增

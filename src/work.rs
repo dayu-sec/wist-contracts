@@ -22,6 +22,8 @@
 //! 这里下发的 `paused` 是**授权层状态**：人工、持久、跨重启。两者在观测里必须能分辨，
 //! 不要合并成一个 paused —— 合并之后「谁把采集停了」就再也说不清。
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::capability_report::LogsCapabilities;
@@ -187,6 +189,10 @@ pub struct SelectionBasis {
     pub facts_used: Vec<SelectionFact>,
     #[serde(default)]
     pub selected_units: Vec<String>,
+    /// 选中单元的 origin（D8）：`curated` | `host_config`，与 `selected_units` 一一对应。
+    /// 旧快照没有该字段时为空，消费方按 catalog 单元 origin 或 `curated` 兼容。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_unit_origins: Vec<SelectionUnitOrigin>,
     #[serde(default)]
     pub excluded_units: Vec<SelectionExclusion>,
     /// 容器选择器展开结果（D4）：选中的容器标识（容器名）。
@@ -202,6 +208,16 @@ pub struct SelectionBasis {
     #[serde(default)]
     pub decided_by: String,
     pub decided_at: String,
+}
+
+/// 选中单元及其来源（D8 审计）：同一份 `SelectionBasis` 内必须唯一。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Content")]
+#[serde(deny_unknown_fields)]
+pub struct SelectionUnitOrigin {
+    pub unit_id: String,
+    /// `curated` | `host_config`（见 [`unit_origin`]）。
+    pub origin: String,
 }
 
 /// 一条事实依据（`source`: process / process_path / package / listen_port / device / resource / declaration）。
@@ -236,6 +252,22 @@ pub struct SelectionTargetExclusion {
     pub reason_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+}
+
+impl SelectionUnitOrigin {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.unit_id.trim().is_empty() {
+            return Err("SelectionUnitOrigin.unit_id 不能为空".to_string());
+        }
+        if !unit_origin::is_valid(&self.origin) {
+            return Err(format!(
+                "SelectionUnitOrigin.origin {:?} 不在闭集 {:?}",
+                self.origin,
+                unit_origin::ALL
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl SelectionFact {
@@ -304,6 +336,16 @@ impl SelectionBasis {
         }
         for fact in &self.facts_used {
             fact.validate()?;
+        }
+        let mut origins: BTreeSet<&str> = BTreeSet::new();
+        for entry in &self.selected_unit_origins {
+            entry.validate()?;
+            if !origins.insert(entry.unit_id.as_str()) {
+                return Err(format!(
+                    "SelectionBasis.selected_unit_origins 重复 unit_id {:?}",
+                    entry.unit_id
+                ));
+            }
         }
         for exclusion in &self.excluded_units {
             exclusion.validate()?;
@@ -1080,6 +1122,135 @@ pub mod content_kind {
     }
 }
 
+/// 执行形态（轴 B；D2 闭集）：单元来源怎么持续执行。
+///
+/// 由来源 kind 派生（见 [`CollectionSourceKind::execution_shape`]），不写进目录。
+/// `rule_watch` 是常驻观察（`InternalFlow`），`bounded_watch` 是限时观测（`command_kind=watch_flow`）。
+pub mod execution_shape {
+    pub const CONTINUOUS_TAIL: &str = "continuous_tail";
+    pub const PERIODIC_EXPORT: &str = "periodic_export";
+    pub const PERIODIC_METRIC: &str = "periodic_metric";
+    pub const WINDOW_AGGREGATE: &str = "window_aggregate";
+    pub const RULE_WATCH: &str = "rule_watch";
+    pub const BOUNDED_WATCH: &str = "bounded_watch";
+    pub const ALL: &[&str] = &[
+        CONTINUOUS_TAIL,
+        PERIODIC_EXPORT,
+        PERIODIC_METRIC,
+        WINDOW_AGGREGATE,
+        RULE_WATCH,
+        BOUNDED_WATCH,
+    ];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// 目标寻址模式（轴 C；D2 闭集）：谁决定来源的 `target`。
+///
+/// 与 `SourceKind` 一样是来源的契约属性（见 [`CollectionSourceKind::target_mode`]），
+/// 不在知识库目录里重复声明。
+pub mod target_mode {
+    pub const CURATED_PATH: &str = "curated_path";
+    pub const CURATED_EXPORTER: &str = "curated_exporter";
+    pub const CURATED_PREDICATE: &str = "curated_predicate";
+    pub const INTERVAL: &str = "interval";
+    pub const SELF_DISCOVERED: &str = "self_discovered";
+    pub const CURATED_SIGNATURE: &str = "curated_signature";
+    pub const PLATFORM_ASSIGNED: &str = "platform_assigned";
+    pub const RULE_DSL: &str = "rule_dsl";
+    pub const ALL: &[&str] = &[
+        CURATED_PATH,
+        CURATED_EXPORTER,
+        CURATED_PREDICATE,
+        INTERVAL,
+        SELF_DISCOVERED,
+        CURATED_SIGNATURE,
+        PLATFORM_ASSIGNED,
+        RULE_DSL,
+    ];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// 参数 schema 字段类型（轴 G；D2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceParamKind {
+    String,
+    OptionalString,
+    StringList,
+    ContainerFilters,
+}
+
+/// 一种来源的参数 schema 字段描述（与 [`WorkSpecSourceV2`] 的字段一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceParamSpec {
+    pub name: &'static str,
+    pub kind: SourceParamKind,
+    pub required: bool,
+}
+
+impl SourceParamSpec {
+    pub const fn new(name: &'static str, kind: SourceParamKind, required: bool) -> Self {
+        Self {
+            name,
+            kind,
+            required,
+        }
+    }
+}
+
+const NO_PARAMS: &[SourceParamSpec] = &[];
+const FILE_GLOB_PARAMS: &[SourceParamSpec] = &[
+    SourceParamSpec::new("target", SourceParamKind::String, true),
+    SourceParamSpec::new("multiline", SourceParamKind::String, false),
+    SourceParamSpec::new("exclude_globs", SourceParamKind::StringList, false),
+    SourceParamSpec::new("suffixes", SourceParamKind::StringList, false),
+    SourceParamSpec::new("filters", SourceParamKind::ContainerFilters, false),
+    SourceParamSpec::new("drop_if_contains", SourceParamKind::StringList, false),
+];
+const EXPORTER_PARAMS: &[SourceParamSpec] = &[
+    SourceParamSpec::new("id", SourceParamKind::String, true),
+    SourceParamSpec::new("arg", SourceParamKind::OptionalString, false),
+];
+const PREDICATE_PARAMS: &[SourceParamSpec] = &[SourceParamSpec::new(
+    "predicate",
+    SourceParamKind::String,
+    true,
+)];
+const INTERVAL_PARAMS: &[SourceParamSpec] = &[SourceParamSpec::new(
+    "interval",
+    SourceParamKind::String,
+    true,
+)];
+const TARGET_PARAMS: &[SourceParamSpec] = &[SourceParamSpec::new(
+    "target",
+    SourceParamKind::String,
+    true,
+)];
+
+/// 一种来源的参数 schema（轴 G；D2）：契约可构造即合法，未知字段由 `deny_unknown_fields` 拒绝。
+pub const fn source_param_schema(kind: CollectionSourceKind) -> &'static [SourceParamSpec] {
+    match kind {
+        CollectionSourceKind::FileGlob => FILE_GLOB_PARAMS,
+        CollectionSourceKind::Exporter => EXPORTER_PARAMS,
+        CollectionSourceKind::UnifiedLogPredicate => PREDICATE_PARAMS,
+        CollectionSourceKind::MetricInterval => INTERVAL_PARAMS,
+        CollectionSourceKind::KafkaCluster
+        | CollectionSourceKind::MysqlInstance
+        | CollectionSourceKind::PostgresInstance
+        | CollectionSourceKind::DorisCluster
+        | CollectionSourceKind::ContainerMetrics
+        | CollectionSourceKind::HostFlow => NO_PARAMS,
+        CollectionSourceKind::KeyProcessMetrics
+        | CollectionSourceKind::InterfaceFlow
+        | CollectionSourceKind::WatchFlow => TARGET_PARAMS,
+    }
+}
+
 /// 采集面的作用域（轴 E；D4 闭集）。
 pub mod collection_scope {
     pub const HOST: &str = "host";
@@ -1192,6 +1363,47 @@ pub enum CollectionSourceKind {
 }
 
 impl CollectionSourceKind {
+    /// 这条来源的执行形态（轴 B；D2）。
+    pub const fn execution_shape(self) -> &'static str {
+        match self {
+            Self::FileGlob => execution_shape::CONTINUOUS_TAIL,
+            Self::Exporter | Self::UnifiedLogPredicate => execution_shape::PERIODIC_EXPORT,
+            Self::MetricInterval
+            | Self::KafkaCluster
+            | Self::MysqlInstance
+            | Self::PostgresInstance
+            | Self::DorisCluster
+            | Self::KeyProcessMetrics
+            | Self::ContainerMetrics => execution_shape::PERIODIC_METRIC,
+            Self::HostFlow | Self::InterfaceFlow => execution_shape::WINDOW_AGGREGATE,
+            Self::WatchFlow => execution_shape::RULE_WATCH,
+        }
+    }
+
+    /// 谁决定这条来源的目标（轴 C；D2）。
+    pub const fn target_mode(self) -> &'static str {
+        match self {
+            Self::FileGlob => target_mode::CURATED_PATH,
+            Self::Exporter => target_mode::CURATED_EXPORTER,
+            Self::UnifiedLogPredicate => target_mode::CURATED_PREDICATE,
+            Self::MetricInterval => target_mode::INTERVAL,
+            Self::KafkaCluster
+            | Self::MysqlInstance
+            | Self::PostgresInstance
+            | Self::DorisCluster
+            | Self::ContainerMetrics
+            | Self::HostFlow => target_mode::SELF_DISCOVERED,
+            Self::KeyProcessMetrics => target_mode::CURATED_SIGNATURE,
+            Self::InterfaceFlow => target_mode::PLATFORM_ASSIGNED,
+            Self::WatchFlow => target_mode::RULE_DSL,
+        }
+    }
+
+    /// 这条来源的参数 schema（轴 G；D2）。
+    pub const fn param_schema(self) -> &'static [SourceParamSpec] {
+        source_param_schema(self)
+    }
+
     pub const ALL: [Self; 13] = [
         Self::FileGlob,
         Self::Exporter,
@@ -1984,6 +2196,7 @@ impl WorkSpec {
 /// 注意：kind 对了**还不够** —— 目标形态也有限制，见 [`is_executable_source`]：
 /// `FileGlob` 要是**绝对路径**（显式路径或受支持的 glob）、`Exporter` 要是**已知导出器 ID**、
 /// `HostFlow` 与自探域的指标（Kafka / MySQL / PG / Doris / 容器）`target` 只能是 `auto`（含空）、
+/// `InterfaceFlow` 要是 `iface:<name>`（或网关落实的 `platform`）、`WatchFlow` 要是规则 DSL、
 /// `KeyProcessMetrics` 的 `target` 要能解析成签名列表。
 /// 只按 kind 判会把「`**` 递归」「`~` 与相对路径」「写错的导出器」「写死的网卡名」
 /// 当成可采，而那在采集端落不了地。
@@ -1992,6 +2205,8 @@ pub const EXECUTABLE_SOURCE_KINDS: &[&str] = &[
     "MetricInterval",
     "Exporter",
     "HostFlow",
+    // 网卡全流量：`iface:<name>`（目录里的 `platform` 由网关落实后下发）。
+    "InterfaceFlow",
     // 外部系统指标（自探域）：端点由 agentd 自己探，`target` 只认 `auto`。
     "KafkaCluster",
     "MysqlInstance",
@@ -4166,6 +4381,10 @@ mod tests {
                 value: "postgres".to_string(),
             }],
             selected_units: vec!["linux-container-stdout".to_string()],
+            selected_unit_origins: vec![SelectionUnitOrigin {
+                unit_id: "linux-container-stdout".to_string(),
+                origin: "curated".to_string(),
+            }],
             excluded_units: vec![SelectionExclusion {
                 unit_id: "linux-watch-flow".to_string(),
                 reason_code: "match_unsatisfied".to_string(),
@@ -4186,6 +4405,10 @@ mod tests {
             json.contains("\"selected_targets\":[\"postgres\"]"),
             "{json}"
         );
+        assert!(
+            json.contains("\"selected_unit_origins\":[{\"unit_id\":\"linux-container-stdout\",\"origin\":\"curated\"}]"),
+            "{json}"
+        );
         assert!(json.contains("\"excluded_targets\""), "{json}");
         let decoded: SelectionBasis = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, basis);
@@ -4196,9 +4419,14 @@ mod tests {
         let decoded: SelectionBasis = serde_json::from_str(old).expect("old basis");
         assert!(decoded.selected_targets.is_empty());
         assert!(decoded.excluded_targets.is_empty());
+        assert!(decoded.selected_unit_origins.is_empty());
         let empty_json = serde_json::to_string(&decoded).expect("serialize old");
         assert!(!empty_json.contains("selected_targets"), "{empty_json}");
         assert!(!empty_json.contains("excluded_targets"), "{empty_json}");
+        assert!(
+            !empty_json.contains("selected_unit_origins"),
+            "{empty_json}"
+        );
 
         // 字段漂移必须响。
         let drifted = r#"{"mode":"template","catalog_version":1,"decided_at":"t","decided_by":"admin","targets":[]}"#;
@@ -4383,6 +4611,10 @@ mod tests {
                 value: "postgres".to_string(),
             }],
             selected_units: vec!["u".to_string()],
+            selected_unit_origins: vec![SelectionUnitOrigin {
+                unit_id: "u".to_string(),
+                origin: unit_origin::CURATED.to_string(),
+            }],
             excluded_units: vec![SelectionExclusion {
                 unit_id: "u2".to_string(),
                 reason_code: crate::local_work::collection_reason_kind::MATCH_UNSATISFIED
@@ -4417,6 +4649,16 @@ mod tests {
         bad.facts_used[0].source = "bogus".to_string();
         assert!(bad.validate().is_err());
         let mut bad = basis.clone();
+        bad.selected_unit_origins[0].origin = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        bad.selected_unit_origins[0].unit_id.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        let duplicate = bad.selected_unit_origins[0].clone();
+        bad.selected_unit_origins.push(duplicate);
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
         bad.excluded_units[0].reason_code = "platform_mismatch".to_string();
         assert!(bad.validate().is_err());
         let mut bad = basis.clone();
@@ -4425,6 +4667,87 @@ mod tests {
         let mut bad = basis.clone();
         bad.excluded_targets[0].target.clear();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn source_kinds_declare_execution_shape_target_mode_and_param_schema() {
+        for kind in CollectionSourceKind::ALL {
+            assert!(
+                execution_shape::is_valid(kind.execution_shape()),
+                "{} execution_shape {:?} 不在闭集",
+                kind.as_str(),
+                kind.execution_shape()
+            );
+            assert!(
+                target_mode::is_valid(kind.target_mode()),
+                "{} target_mode {:?} 不在闭集",
+                kind.as_str(),
+                kind.target_mode()
+            );
+            let params = kind.param_schema();
+            for param in params {
+                assert!(!param.name.is_empty());
+                assert!(
+                    params.iter().filter(|item| item.name == param.name).count() == 1,
+                    "{} 参数 schema 重复 {}",
+                    kind.as_str(),
+                    param.name
+                );
+            }
+        }
+        assert_eq!(
+            CollectionSourceKind::FileGlob.execution_shape(),
+            execution_shape::CONTINUOUS_TAIL
+        );
+        assert_eq!(
+            CollectionSourceKind::FileGlob.target_mode(),
+            target_mode::CURATED_PATH
+        );
+        assert_eq!(
+            CollectionSourceKind::HostFlow.execution_shape(),
+            execution_shape::WINDOW_AGGREGATE
+        );
+        assert_eq!(
+            CollectionSourceKind::HostFlow.target_mode(),
+            target_mode::SELF_DISCOVERED
+        );
+        assert_eq!(
+            CollectionSourceKind::InterfaceFlow.target_mode(),
+            target_mode::PLATFORM_ASSIGNED
+        );
+        assert_eq!(
+            CollectionSourceKind::WatchFlow.execution_shape(),
+            execution_shape::RULE_WATCH
+        );
+        assert_eq!(
+            CollectionSourceKind::WatchFlow.target_mode(),
+            target_mode::RULE_DSL
+        );
+        let names: Vec<&str> = CollectionSourceKind::FileGlob
+            .param_schema()
+            .iter()
+            .map(|param| param.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "target",
+                "multiline",
+                "exclude_globs",
+                "suffixes",
+                "filters",
+                "drop_if_contains"
+            ]
+        );
+        assert!(CollectionSourceKind::HostFlow.param_schema().is_empty());
+        assert_eq!(
+            CollectionSourceKind::Exporter
+                .param_schema()
+                .iter()
+                .map(|param| param.name)
+                .collect::<Vec<_>>(),
+            vec!["id", "arg"]
+        );
     }
 
     #[test]
