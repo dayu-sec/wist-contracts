@@ -123,6 +123,53 @@ pub struct LogsCapabilities {
     /// 一起塞进数据面），所以缺这项能力时网关**裁源**，不是去掉字段。
     #[serde(default)]
     pub suffixes: Vec<String>,
+    /// 本机支持的采集内容形态（`ContentKind`：`Logs` / `Metrics` / `FlowRecords`；D3）。
+    ///
+    /// 沿用 `logs_capabilities` 这个已落库的能力桶作为采集协商的承载，
+    /// 避免在状态报文中新增顶层字段/存储列；`collect_flows` 的可用性由
+    /// `content_kinds` 包含 `FlowRecords` 判定。
+    #[serde(default)]
+    pub content_kinds: Vec<String>,
+    /// 本机支持的 `WorkSpec` schema 版本（`v1` / `v2`；D5 协商）。
+    ///
+    /// 旧 agentd 不报此字段（空集）→ 网关只发 v1 平铺字段。
+    #[serde(default)]
+    pub work_spec_schema_versions: Vec<String>,
+}
+
+impl LogsCapabilities {
+    /// 本机是否声明支持指定 `WorkSpec` schema 版本。
+    pub fn supports_work_spec_schema(&self, version: &str) -> bool {
+        self.work_spec_schema_versions
+            .iter()
+            .any(|value| value == version)
+    }
+
+    /// 本机是否声明支持指定采集内容形态（`Logs` / `Metrics` / `FlowRecords`）。
+    pub fn supports_content_kind(&self, kind: &str) -> bool {
+        self.content_kinds.iter().any(|value| value == kind)
+    }
+
+    /// 校验 D3/D5 新增闭集字段（旧 agentd 空数组合法）。
+    pub fn validate(&self) -> Result<(), String> {
+        for kind in &self.content_kinds {
+            if !crate::work::content_kind::is_valid(kind) {
+                return Err(format!(
+                    "LogsCapabilities.content_kinds 含未知值 {kind:?}（允许：{:?}）",
+                    crate::work::content_kind::ALL
+                ));
+            }
+        }
+        for version in &self.work_spec_schema_versions {
+            if !crate::work::WORK_SPEC_SCHEMA_VERSIONS.contains(&version.as_str()) {
+                return Err(format!(
+                    "LogsCapabilities.work_spec_schema_versions 含未知值 {version:?}（允许：{:?}）",
+                    crate::work::WORK_SPEC_SCHEMA_VERSIONS
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
@@ -258,6 +305,52 @@ mod tests {
         // 字段漂移仍要显形（与同族结构一致）。
         let drifted = r#"{"file_inputs":[],"nope":1}"#;
         assert!(serde_json::from_str::<LogsCapabilities>(drifted).is_err());
+    }
+
+    #[test]
+    fn logs_capabilities_carry_content_kinds_and_work_spec_schemas() {
+        // 旧 agent 不报 D3/D5 新字段：默认空集，不能凭空声明支持。
+        let legacy: LogsCapabilities =
+            serde_json::from_str(r#"{"file_inputs":["glob"]}"#).expect("decode legacy");
+        assert!(legacy.content_kinds.is_empty());
+        assert!(legacy.work_spec_schema_versions.is_empty());
+        assert!(!legacy.supports_content_kind("FlowRecords"));
+        assert!(!legacy.supports_work_spec_schema("v2"));
+
+        let full = LogsCapabilities {
+            content_kinds: vec!["Logs".to_string(), "FlowRecords".to_string()],
+            work_spec_schema_versions: vec!["v1".to_string(), "v2".to_string()],
+            ..LogsCapabilities::default()
+        };
+        assert!(full.supports_content_kind("Logs"));
+        assert!(full.supports_content_kind("FlowRecords"));
+        assert!(!full.supports_content_kind("Metrics"));
+        assert!(full.supports_work_spec_schema("v1"));
+        assert!(full.supports_work_spec_schema("v2"));
+        assert!(!full.supports_work_spec_schema("v3"));
+        let json = serde_json::to_string(&full).expect("encode");
+        assert!(json.contains("content_kinds"), "{json}");
+        assert!(json.contains("work_spec_schema_versions"), "{json}");
+        let back: LogsCapabilities = serde_json::from_str(&json).expect("decode");
+        assert_eq!(back, full);
+    }
+
+    #[test]
+    fn logs_capabilities_validate_rejects_unknown_content_kinds_and_schemas() {
+        let legacy: LogsCapabilities = serde_json::from_str(r#"{}"#).expect("decode");
+        assert!(legacy.validate().is_ok());
+        let valid = LogsCapabilities {
+            content_kinds: vec!["Logs".to_string(), "FlowRecords".to_string()],
+            work_spec_schema_versions: vec!["v1".to_string(), "v2".to_string()],
+            ..LogsCapabilities::default()
+        };
+        assert!(valid.validate().is_ok());
+        let mut bad = valid.clone();
+        bad.content_kinds.push("logs".to_string());
+        assert!(bad.validate().is_err());
+        let mut bad = valid.clone();
+        bad.work_spec_schema_versions.push("v3".to_string());
+        assert!(bad.validate().is_err());
     }
 
     #[test]

@@ -67,6 +67,254 @@ pub enum WorkKind {
     OneShot,
 }
 
+/// 授权来源闭集（D6）：谁发起的这份常驻工作授权。
+///
+/// 暂停 / 恢复 / 撤回**不改写**原始来源；优先级：`admin`（含 `template`）> `key_service` > `auto_baseline`。
+/// `spec_origin` 与它分工：`spec_origin` 记内容规格从哪来（配置刷新可记 `host_config`），
+/// 不改 `grant_origin`。
+pub mod grant_origin {
+    pub const ADMIN: &str = "admin";
+    pub const TEMPLATE: &str = "template";
+    pub const KEY_SERVICE: &str = "key_service";
+    pub const AUTO_BASELINE: &str = "auto_baseline";
+    pub const ALL: [&str; 4] = [ADMIN, TEMPLATE, KEY_SERVICE, AUTO_BASELINE];
+
+    /// 旧数据缺 `grant_origin` 时按 `updated_by` 兼容推断。
+    pub fn from_actor(actor: &str) -> &'static str {
+        match actor.trim() {
+            "auto:baseline" => AUTO_BASELINE,
+            "key-service" => KEY_SERVICE,
+            "template" => TEMPLATE,
+            _ => ADMIN,
+        }
+    }
+
+    /// 来源优先级：人工/模板 > 关键服务 > 自动基线。用于重复授权时避免降级原始来源。
+    pub fn priority(origin: &str) -> u8 {
+        match origin.trim() {
+            ADMIN | TEMPLATE => 3,
+            KEY_SERVICE => 2,
+            AUTO_BASELINE => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn is_valid(origin: &str) -> bool {
+        ALL.contains(&origin.trim())
+    }
+}
+
+/// 内容规格来源（D6/D8）：`grant_origin` 之外单独记“这份 spec 从哪来”。
+///
+/// 配置刷新（自定义采集目录变更）只改 `spec` 与 `spec_origin=host_config`，不改 `grant_origin`。
+pub mod spec_origin {
+    pub const CURATED: &str = "curated";
+    pub const HOST_CONFIG: &str = "host_config";
+    pub const MANUAL: &str = "manual";
+    pub const ALL: [&str; 3] = [CURATED, HOST_CONFIG, MANUAL];
+
+    pub fn is_valid(origin: &str) -> bool {
+        ALL.contains(&origin.trim())
+    }
+}
+
+/// `SelectionBasis.mode` 的闭集（D6）。
+pub mod selection_mode {
+    pub const TEMPLATE: &str = "template";
+    pub const DERIVED: &str = "derived";
+    pub const MANUAL: &str = "manual";
+    pub const RECOMMENDED: &str = "recommended";
+    pub const ALL: &[&str] = &[TEMPLATE, DERIVED, MANUAL, RECOMMENDED];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// `SelectionBasis.catalog_origin` 的闭集（与模型 `CatalogOrigin` 一致）。
+pub mod catalog_origin {
+    pub const CENTER: &str = "Center";
+    pub const GATEWAY: &str = "Gateway";
+    pub const ALL: &[&str] = &[CENTER, GATEWAY];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// `SelectionFact.source` 的闭集（事实来源）。
+pub mod selection_fact_source {
+    pub const PROCESS: &str = "process";
+    pub const PROCESS_PATH: &str = "process_path";
+    pub const PACKAGE: &str = "package";
+    pub const LISTEN_PORT: &str = "listen_port";
+    pub const DEVICE: &str = "device";
+    pub const RESOURCE: &str = "resource";
+    pub const DECLARATION: &str = "declaration";
+    pub const ALL: &[&str] = &[
+        PROCESS,
+        PROCESS_PATH,
+        PACKAGE,
+        LISTEN_PORT,
+        DEVICE,
+        RESOURCE,
+        DECLARATION,
+    ];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// 选中依据（D6/D4）：回答“这份采集内容凭什么选中/排除这些单元”。
+///
+/// 与 `ContentSet::expand` 同源；G1 授权/重新授权时持久化并可查询。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Content")]
+#[serde(deny_unknown_fields)]
+pub struct SelectionBasis {
+    /// `template` | `derived` | `manual` | `recommended`
+    pub mode: String,
+    pub catalog_version: i64,
+    /// `Center` | `Gateway`
+    #[serde(default)]
+    pub catalog_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version: Option<i64>,
+    #[serde(default)]
+    pub facts_used: Vec<SelectionFact>,
+    #[serde(default)]
+    pub selected_units: Vec<String>,
+    #[serde(default)]
+    pub excluded_units: Vec<SelectionExclusion>,
+    /// 容器选择器展开结果（D4）：选中的容器标识（容器名）。
+    ///
+    /// 只存展开结果作审计，不存执行参数（过滤器本身在 `WorkSpec` source 里）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_targets: Vec<String>,
+    /// 容器选择器展开结果（D4）：排除的容器标识与原因。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_targets: Vec<SelectionTargetExclusion>,
+    #[serde(default)]
+    pub required_privileges: Vec<String>,
+    #[serde(default)]
+    pub decided_by: String,
+    pub decided_at: String,
+}
+
+/// 一条事实依据（`source`: process / process_path / package / listen_port / device / resource / declaration）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Content")]
+#[serde(deny_unknown_fields)]
+pub struct SelectionFact {
+    pub source: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// 没进 spec 的单元及原因（`reason_code` 与 `collection_reason_kind` canonical 闭集同源）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Content")]
+#[serde(deny_unknown_fields)]
+pub struct SelectionExclusion {
+    pub unit_id: String,
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+/// 容器选择器展开后没被选中的目标及原因（D4 审计）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Control", module = "Control.Agent.Content")]
+#[serde(deny_unknown_fields)]
+pub struct SelectionTargetExclusion {
+    /// 容器标识（容器名）。
+    pub target: String,
+    /// 与 `collection_reason_kind` canonical 闭集同源。
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+impl SelectionFact {
+    /// 校验事实来源在闭集内。
+    pub fn validate(&self) -> Result<(), String> {
+        if !selection_fact_source::is_valid(&self.source) {
+            return Err(format!(
+                "SelectionFact.source {:?} 不在闭集 {:?}",
+                self.source,
+                selection_fact_source::ALL
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SelectionExclusion {
+    /// 校验排除原因与对象标识。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.unit_id.trim().is_empty() {
+            return Err("SelectionExclusion.unit_id 不能为空".to_string());
+        }
+        if !crate::local_work::collection_reason_kind::is_valid(&self.reason_code) {
+            return Err(format!(
+                "SelectionExclusion.reason_code {:?} 不在 canonical 闭集",
+                self.reason_code
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SelectionTargetExclusion {
+    /// 校验目标排除项。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.target.trim().is_empty() {
+            return Err("SelectionTargetExclusion.target 不能为空".to_string());
+        }
+        if !crate::local_work::collection_reason_kind::is_valid(&self.reason_code) {
+            return Err(format!(
+                "SelectionTargetExclusion.reason_code {:?} 不在 canonical 闭集",
+                self.reason_code
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl SelectionBasis {
+    /// 校验选中依据的所有闭集字段与嵌套条目（D4/D6/D9）。
+    pub fn validate(&self) -> Result<(), String> {
+        if !selection_mode::is_valid(&self.mode) {
+            return Err(format!(
+                "SelectionBasis.mode {:?} 不在闭集 {:?}",
+                self.mode,
+                selection_mode::ALL
+            ));
+        }
+        if !self.catalog_origin.trim().is_empty() && !catalog_origin::is_valid(&self.catalog_origin)
+        {
+            return Err(format!(
+                "SelectionBasis.catalog_origin {:?} 不在闭集 {:?}",
+                self.catalog_origin,
+                catalog_origin::ALL
+            ));
+        }
+        for fact in &self.facts_used {
+            fact.validate()?;
+        }
+        for exclusion in &self.excluded_units {
+            exclusion.validate()?;
+        }
+        for exclusion in &self.excluded_targets {
+            exclusion.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// 常驻工作：网关声明该 Agent 应当持续执行的工作。
 ///
 /// 粒度是**采集面**（一个面 = 一份工作），不是 capability：一份 `collect_logs` 会裹住十几个面，
@@ -84,7 +332,10 @@ pub struct StandingWork {
     pub spec: String,
     /// 本工作按哪一版目录展开：目录换版**不追改**已授权工作（要跟新版得走新提案 + 审定）。
     pub catalog_version: i64,
-    /// 生效依据：指向已批准的提案（人工直填 spec 时为空）。
+    /// 生效依据：指向已批准的提案。
+    ///
+    /// **已弃用（D6，2026-12-19）**：`WorkProposal` 本期不接线，字段保留一版恒空后删除；
+    /// 采集范围变更留审由 `grant_origin` + `SelectionBasis` 承担。
     #[serde(default)]
     pub proposal_id: Option<String>,
     /// 期望版本：网关每次改动 +1；agentd 回报实际版本，与它比对即得漂移。
@@ -92,8 +343,89 @@ pub struct StandingWork {
     pub effective_from: String,
     /// 见 [`STANDING_WORK_STATUSES`]。
     pub status: String,
+    /// 授权来源闭集（见 [`grant_origin`]，D6）。
+    ///
+    /// 存储/管理面会保留该字段；下发给 agentd 的 `WorkGrant` 必须通过
+    /// [`serialize_standing_works_wire`] 裁掉它（旧 agentd 的 `StandingWork` 是
+    /// `deny_unknown_fields`，直接序列化带新字段会整份拒收）。
+    #[serde(default)]
+    pub grant_origin: String,
+    /// 内容规格来源（见 [`spec_origin`]，D6/D8）；同样仅网关内部管理面使用。
+    #[serde(default)]
+    pub spec_origin: String,
     pub updated_by: String,
     pub updated_at: String,
+}
+
+impl StandingWork {
+    /// 校验授权来源 / 规格来源闭集（空串 = 旧数据未回填，允许）。
+    pub fn validate_origins(&self) -> Result<(), String> {
+        if !self.grant_origin.trim().is_empty() && !grant_origin::is_valid(&self.grant_origin) {
+            return Err(format!(
+                "StandingWork.grant_origin {:?} 不在闭集 {:?}",
+                self.grant_origin,
+                grant_origin::ALL
+            ));
+        }
+        if !self.spec_origin.trim().is_empty() && !spec_origin::is_valid(&self.spec_origin) {
+            return Err(format!(
+                "StandingWork.spec_origin {:?} 不在闭集 {:?}",
+                self.spec_origin,
+                spec_origin::ALL
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 下发给 agentd 的常驻工作投影：只包含 `WorkGrant` 线上已有的字段。
+///
+/// 单独定义投影而不是给 [`StandingWork`] 加 `skip_serializing`：后者会让同一类型
+/// 在存储/导出时也静默丢字段；`wist-api` 的 `WorkGrant.standing` 用
+/// `serialize_with = "wist_contracts::work::serialize_standing_works_wire"` 调用本投影。
+#[derive(Debug, Clone, Serialize)]
+pub struct StandingWorkWire<'a> {
+    pub work_id: &'a str,
+    pub agent_id: &'a str,
+    pub family: &'a str,
+    pub spec: &'a str,
+    pub catalog_version: i64,
+    pub proposal_id: Option<&'a str>,
+    pub plan_version: i64,
+    pub effective_from: &'a str,
+    pub status: &'a str,
+    pub updated_by: &'a str,
+    pub updated_at: &'a str,
+}
+
+impl<'a> From<&'a StandingWork> for StandingWorkWire<'a> {
+    fn from(work: &'a StandingWork) -> Self {
+        Self {
+            work_id: &work.work_id,
+            agent_id: &work.agent_id,
+            family: &work.family,
+            spec: &work.spec,
+            catalog_version: work.catalog_version,
+            proposal_id: work.proposal_id.as_deref(),
+            plan_version: work.plan_version,
+            effective_from: &work.effective_from,
+            status: &work.status,
+            updated_by: &work.updated_by,
+            updated_at: &work.updated_at,
+        }
+    }
+}
+
+/// 用于 `WorkGrant.standing` 的 `serialize_with`：裁掉网关内部字段，线格式与旧版一致。
+pub fn serialize_standing_works_wire<S>(
+    works: &[StandingWork],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let wire: Vec<StandingWorkWire<'_>> = works.iter().map(StandingWorkWire::from).collect();
+    serde::Serialize::serialize(&wire, serializer)
 }
 
 /// 一次性工作：有计划开始时间与期限，有明确终态。
@@ -194,7 +526,8 @@ pub struct WorkSpec {
 #[serde(deny_unknown_fields)]
 pub struct WorkSpecUnit {
     pub unit_id: String,
-    /// `collect_logs` | `collect_metrics`：该单元由哪类采集器承接。
+    /// `collect_logs` | `collect_metrics` | `collect_flows`：该单元由哪类采集器承接。
+    /// 派生关系见 [`content_kind`]（旧流单元可能仍带 `collect_logs`，兼容到迁移收口）。
     pub capability: String,
     /// 数据面 rule/oml 标识（空 = 该单元还没接上规则，理论不会入工作）。
     #[serde(default)]
@@ -280,12 +613,498 @@ pub struct WorkSpecSource {
     pub drop_if_contains: Vec<String>,
 }
 
+// ── WorkSpec v2（D5，2026-12-19）────────────────────────────────────────────
+//
+// v1（上面的 `WorkSpec`/`WorkSpecSource`）保留解析/编码兼容到下线：它是平铺并集，
+// 跨 kind 的非法组合也能构造。v2 显式带 `schema_version="v2"`，`sources[]` 按来源
+// kind 做 internally-tagged 强类型枚举（`kind` 字段在 JSON 顶层），每种 kind 只暴露
+// 自己的参数：契约可构造即合法。
+//
+// 版本通过 agentd 能力上报协商（D5）：只认识 v1 的旧 agentd 永远收不到 v2。
+// 知识库装载 / 网关授权与物化 / agentd apply 共用 `WorkSpecV2::from_v1` 与类型本身的校验。
+
+/// `WorkSpec` 的旧 schema（平铺来源字段，无 `schema_version` 字段）。
+pub const WORK_SPEC_SCHEMA_VERSION_V1: &str = "v1";
+/// 强类型 `WorkSpec` schema（带 `schema_version` 与 kind-tagged 的来源）。
+pub const WORK_SPEC_SCHEMA_VERSION_V2: &str = "v2";
+/// 可协商的 `WorkSpec` schema 版本闭集（按兼容顺序排列）。
+pub const WORK_SPEC_SCHEMA_VERSIONS: &[&str] =
+    &[WORK_SPEC_SCHEMA_VERSION_V1, WORK_SPEC_SCHEMA_VERSION_V2];
+
+/// `WorkSpec` 解析/转换/编码错误：区分 JSON 语法错误与 schema 语义错误。
+///
+/// 不再把版本不匹配 / 跨 kind 参数错误伪装成 `serde_json::Error::io`，
+/// 让调用方能分别处理解析失败与契约不合法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkSpecError {
+    /// JSON 语法/结构解析错误。
+    Json(String),
+    /// schema 语义错误（版本、跨 kind 参数、目标形态等）。
+    Schema(String),
+}
+
+impl WorkSpecError {
+    pub fn schema(message: impl Into<String>) -> Self {
+        Self::Schema(message.into())
+    }
+}
+
+impl std::fmt::Display for WorkSpecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Json(message) | Self::Schema(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for WorkSpecError {}
+
+impl From<serde_json::Error> for WorkSpecError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err.to_string())
+    }
+}
+
+/// 一份常驻工作的 v2 工作参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSpecV2 {
+    /// 必须为 [`WORK_SPEC_SCHEMA_VERSION_V2`]。
+    pub schema_version: String,
+    /// 本工作包含的采集单元（已按该机器的事实裁剪过）。
+    #[serde(default)]
+    pub units: Vec<WorkSpecUnitV2>,
+}
+
+/// v2 的一个已物化采集单元。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSpecUnitV2 {
+    pub unit_id: String,
+    /// `collect_logs` | `collect_metrics` | `collect_flows`（由内容形态派生）。
+    pub capability: String,
+    #[serde(default)]
+    pub rule_ref: String,
+    #[serde(default)]
+    pub requires_privilege: String,
+    #[serde(default)]
+    pub sources: Vec<WorkSpecSourceV2>,
+}
+
+/// v2 的采集来源：按 `kind` 强类型，禁止跨 kind 参数。
+///
+/// JSON 形如 `{"kind":"FileGlob","target":"/var/log/x.log"}`；
+/// 自探/自动目标类（Kafka / MySQL / PG / Doris / 容器指标 / HostFlow）
+/// 在 v2 不带 `target`（"只能 auto" 由类型直接保证）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum WorkSpecSourceV2 {
+    FileGlob {
+        target: String,
+        #[serde(
+            default = "default_multiline",
+            skip_serializing_if = "is_default_multiline"
+        )]
+        multiline: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_globs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suffixes: Vec<String>,
+        #[serde(default, skip_serializing_if = "ContainerFilters::is_empty")]
+        filters: ContainerFilters,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        drop_if_contains: Vec<String>,
+    },
+    Exporter {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<String>,
+    },
+    UnifiedLogPredicate {
+        predicate: String,
+    },
+    MetricInterval {
+        interval: String,
+    },
+    KafkaCluster {},
+    MysqlInstance {},
+    PostgresInstance {},
+    DorisCluster {},
+    KeyProcessMetrics {
+        target: String,
+    },
+    ContainerMetrics {},
+    HostFlow {},
+    InterfaceFlow {
+        target: String,
+    },
+    WatchFlow {
+        target: String,
+    },
+}
+
+impl WorkSpecSourceV2 {
+    /// 对应的 `CollectionSourceKind`：kind 名与内容形态都从它派生，避免多处手写。
+    pub const fn source_kind(&self) -> CollectionSourceKind {
+        match self {
+            Self::FileGlob { .. } => CollectionSourceKind::FileGlob,
+            Self::Exporter { .. } => CollectionSourceKind::Exporter,
+            Self::UnifiedLogPredicate { .. } => CollectionSourceKind::UnifiedLogPredicate,
+            Self::MetricInterval { .. } => CollectionSourceKind::MetricInterval,
+            Self::KafkaCluster {} => CollectionSourceKind::KafkaCluster,
+            Self::MysqlInstance {} => CollectionSourceKind::MysqlInstance,
+            Self::PostgresInstance {} => CollectionSourceKind::PostgresInstance,
+            Self::DorisCluster {} => CollectionSourceKind::DorisCluster,
+            Self::KeyProcessMetrics { .. } => CollectionSourceKind::KeyProcessMetrics,
+            Self::ContainerMetrics {} => CollectionSourceKind::ContainerMetrics,
+            Self::HostFlow {} => CollectionSourceKind::HostFlow,
+            Self::InterfaceFlow { .. } => CollectionSourceKind::InterfaceFlow,
+            Self::WatchFlow { .. } => CollectionSourceKind::WatchFlow,
+        }
+    }
+
+    /// 协议 kind 名（与 [`CollectionSourceKind::as_str`] 一致）。
+    pub const fn kind_name(&self) -> &'static str {
+        self.source_kind().as_str()
+    }
+
+    /// 这条来源对应的内容形态（与 [`CollectionSourceKind::content_kind`] 同源）。
+    pub const fn content_kind(&self) -> &'static str {
+        self.source_kind().content_kind()
+    }
+}
+
+fn is_default_multiline(value: &String) -> bool {
+    value == "none"
+}
+
+fn source_has_file_only_options(source: &WorkSpecSource) -> bool {
+    source.multiline != "none"
+        || !source.exclude_globs.is_empty()
+        || !source.suffixes.is_empty()
+        || !source.filters.is_empty()
+        || !source.drop_if_contains.is_empty()
+}
+
+fn source_v1_to_v2(source: &WorkSpecSource) -> Result<WorkSpecSourceV2, String> {
+    let kind = CollectionSourceKind::parse(&source.kind)
+        .ok_or_else(|| format!("未知来源 kind {:?}", source.kind))?;
+    if kind != CollectionSourceKind::FileGlob && source_has_file_only_options(source) {
+        return Err(format!(
+            "来源 kind {} 不能携带 FileGlob 专属参数（multiline / exclude_globs / suffixes / filters / drop_if_contains）",
+            kind.as_str()
+        ));
+    }
+    let reject_target = |reason: &str| -> Result<WorkSpecSourceV2, String> {
+        Err(format!(
+            "来源 {} 的 target {:?} 不合法：{reason}",
+            kind.as_str(),
+            source.target
+        ))
+    };
+    match kind {
+        CollectionSourceKind::FileGlob => Ok(WorkSpecSourceV2::FileGlob {
+            target: source.target.clone(),
+            multiline: source.multiline.clone(),
+            exclude_globs: source.exclude_globs.clone(),
+            suffixes: source.suffixes.clone(),
+            filters: source.filters.clone(),
+            drop_if_contains: source.drop_if_contains.clone(),
+        }),
+        CollectionSourceKind::Exporter => {
+            let (id, arg) = parse_exporter_target(&source.target).ok_or_else(|| {
+                format!(
+                    "Exporter target {:?} 不是合法的 id 或 id:arg",
+                    source.target
+                )
+            })?;
+            Ok(WorkSpecSourceV2::Exporter {
+                id: id.to_string(),
+                arg: arg.map(str::to_string),
+            })
+        }
+        CollectionSourceKind::UnifiedLogPredicate => {
+            if source.target.trim().is_empty() {
+                return reject_target("predicate 不能为空");
+            }
+            Ok(WorkSpecSourceV2::UnifiedLogPredicate {
+                predicate: source.target.clone(),
+            })
+        }
+        CollectionSourceKind::MetricInterval => {
+            if parse_interval_seconds(&source.target).is_none() {
+                return reject_target("不是合法的周期（如 15s / 5m）");
+            }
+            Ok(WorkSpecSourceV2::MetricInterval {
+                interval: source.target.clone(),
+            })
+        }
+        CollectionSourceKind::KafkaCluster => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::KafkaCluster {})
+        }
+        CollectionSourceKind::MysqlInstance => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::MysqlInstance {})
+        }
+        CollectionSourceKind::PostgresInstance => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::PostgresInstance {})
+        }
+        CollectionSourceKind::DorisCluster => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::DorisCluster {})
+        }
+        CollectionSourceKind::KeyProcessMetrics => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("不是合法的关键进程签名列表");
+            }
+            Ok(WorkSpecSourceV2::KeyProcessMetrics {
+                target: source.target.clone(),
+            })
+        }
+        CollectionSourceKind::ContainerMetrics => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::ContainerMetrics {})
+        }
+        CollectionSourceKind::HostFlow => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("target 只认空或 auto");
+            }
+            Ok(WorkSpecSourceV2::HostFlow {})
+        }
+        CollectionSourceKind::InterfaceFlow => {
+            if !kind.accepts_target(&source.target)
+                && !is_platform_interface_flow_target(&source.target)
+            {
+                return reject_target("应为 iface:<name>、platform 或合法目标");
+            }
+            Ok(WorkSpecSourceV2::InterfaceFlow {
+                target: source.target.clone(),
+            })
+        }
+        CollectionSourceKind::WatchFlow => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("不是合法的 WatchFlow 规则");
+            }
+            Ok(WorkSpecSourceV2::WatchFlow {
+                target: source.target.clone(),
+            })
+        }
+    }
+}
+
+fn default_v1_source(kind: CollectionSourceKind, target: String) -> WorkSpecSource {
+    WorkSpecSource {
+        kind: kind.as_str().to_string(),
+        target,
+        multiline: default_multiline(),
+        exclude_globs: Vec::new(),
+        suffixes: Vec::new(),
+        filters: ContainerFilters::default(),
+        drop_if_contains: Vec::new(),
+    }
+}
+
+fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
+    let kind = source.source_kind();
+    match source {
+        WorkSpecSourceV2::FileGlob {
+            target,
+            multiline,
+            exclude_globs,
+            suffixes,
+            filters,
+            drop_if_contains,
+        } => WorkSpecSource {
+            kind: kind.as_str().to_string(),
+            target: target.clone(),
+            multiline: multiline.clone(),
+            exclude_globs: exclude_globs.clone(),
+            suffixes: suffixes.clone(),
+            filters: filters.clone(),
+            drop_if_contains: drop_if_contains.clone(),
+        },
+        WorkSpecSourceV2::Exporter { id, arg } => {
+            let target = match arg {
+                Some(arg) => format!("{id}:{arg}"),
+                None => id.clone(),
+            };
+            default_v1_source(kind, target)
+        }
+        WorkSpecSourceV2::UnifiedLogPredicate { predicate } => {
+            default_v1_source(kind, predicate.clone())
+        }
+        WorkSpecSourceV2::MetricInterval { interval } => default_v1_source(kind, interval.clone()),
+        WorkSpecSourceV2::KafkaCluster {}
+        | WorkSpecSourceV2::MysqlInstance {}
+        | WorkSpecSourceV2::PostgresInstance {}
+        | WorkSpecSourceV2::DorisCluster {}
+        | WorkSpecSourceV2::ContainerMetrics {}
+        | WorkSpecSourceV2::HostFlow {} => default_v1_source(kind, AUTO_TARGET.to_string()),
+        WorkSpecSourceV2::KeyProcessMetrics { target }
+        | WorkSpecSourceV2::InterfaceFlow { target }
+        | WorkSpecSourceV2::WatchFlow { target } => default_v1_source(kind, target.clone()),
+    }
+}
+
+impl WorkSpecV2 {
+    /// 解析 v2 `WorkSpec`（校验 `schema_version == "v2"`）。
+    pub fn parse(spec: &str) -> Result<Self, WorkSpecError> {
+        let parsed: Self = serde_json::from_str(spec)?;
+        if parsed.schema_version != WORK_SPEC_SCHEMA_VERSION_V2 {
+            return Err(WorkSpecError::schema(format!(
+                "WorkSpec schema_version {:?} 不是 {:?}",
+                parsed.schema_version, WORK_SPEC_SCHEMA_VERSION_V2
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// 序列化 v2 `WorkSpec`（字段顺序固定）。
+    pub fn encode(&self) -> Result<String, WorkSpecError> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// 从 v1 `WorkSpec` 升级到 v2（校验跨 kind 参数与目标形态）。
+    pub fn from_v1(v1: &WorkSpec) -> Result<Self, WorkSpecError> {
+        let units = v1
+            .units
+            .iter()
+            .map(|unit| {
+                let sources = unit
+                    .sources
+                    .iter()
+                    .map(source_v1_to_v2)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(WorkSpecError::schema)?;
+                Ok(WorkSpecUnitV2 {
+                    unit_id: unit.unit_id.clone(),
+                    capability: unit.capability.clone(),
+                    rule_ref: unit.rule_ref.clone(),
+                    requires_privilege: unit.requires_privilege.clone(),
+                    sources,
+                })
+            })
+            .collect::<Result<Vec<_>, WorkSpecError>>()?;
+        Ok(Self {
+            schema_version: WORK_SPEC_SCHEMA_VERSION_V2.to_string(),
+            units,
+        })
+    }
+
+    /// 降级/编码为 v1（给只认识 v1 的旧 agentd；D5 协商的裁剪结果）。
+    pub fn to_v1(&self) -> WorkSpec {
+        WorkSpec {
+            units: self
+                .units
+                .iter()
+                .map(|unit| WorkSpecUnit {
+                    unit_id: unit.unit_id.clone(),
+                    capability: unit.capability.clone(),
+                    rule_ref: unit.rule_ref.clone(),
+                    requires_privilege: unit.requires_privilege.clone(),
+                    sources: unit.sources.iter().map(source_v2_to_v1).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl WorkSpec {
+    /// 升级到 v2（失败返回原因，不静默丢弃非法字段）。
+    pub fn to_v2(&self) -> Result<WorkSpecV2, WorkSpecError> {
+        WorkSpecV2::from_v1(self)
+    }
+
+    /// 从 v2 降级/还原为 v1 内存形状。
+    pub fn from_v2(v2: &WorkSpecV2) -> Self {
+        v2.to_v1()
+    }
+}
+
 /// 采集能力（`WorkSpecUnit.capability`）。
 ///
 /// 网关按能力做派单闸门（该面至少一个 `active` 单元），agentd 按能力分派采集器。
 pub mod capability {
     pub const COLLECT_LOGS: &str = "collect_logs";
     pub const COLLECT_METRICS: &str = "collect_metrics";
+    /// 流记录能力（D3 加性新增）：由 `ContentKind=FlowRecords` 派生。
+    /// 旧流单元可能仍写 `collect_logs` 兼容到迁移收口，不再新建。
+    pub const COLLECT_FLOWS: &str = "collect_flows";
+    pub const ALL: &[&str] = &[COLLECT_LOGS, COLLECT_METRICS, COLLECT_FLOWS];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// 采集内容的形态（轴 A；D3 闭集）。
+///
+/// 单元继承所属面的 `content_kind`；`capability` 由它派生：
+/// `Logs → collect_logs`、`Metrics → collect_metrics`、`FlowRecords → collect_flows`。
+pub mod content_kind {
+    pub const LOGS: &str = "Logs";
+    pub const METRICS: &str = "Metrics";
+    pub const FLOW_RECORDS: &str = "FlowRecords";
+
+    pub const ALL: &[&str] = &[LOGS, METRICS, FLOW_RECORDS];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+
+    /// 由形态派生能力（与 [`super::capability`] 对应）。
+    ///
+    /// 直接匹配常量而不是字节字面量：常量改名/改值时映射会自动跟随。
+    pub fn capability_of(value: &str) -> Option<&'static str> {
+        if value == LOGS {
+            Some(super::capability::COLLECT_LOGS)
+        } else if value == METRICS {
+            Some(super::capability::COLLECT_METRICS)
+        } else if value == FLOW_RECORDS {
+            Some(super::capability::COLLECT_FLOWS)
+        } else {
+            None
+        }
+    }
+}
+
+/// 采集面的作用域（轴 E；D4 闭集）。
+pub mod collection_scope {
+    pub const HOST: &str = "host";
+    pub const CONTAINER: &str = "container";
+    pub const SERVICE_INSTANCE: &str = "service_instance";
+    pub const ALL: &[&str] = &[HOST, CONTAINER, SERVICE_INSTANCE];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+// 敏感度两维（轴 F；D9）的唯一真源在 `crate::sensitivity`。
+// 这里保留 `work::impact_scope` / `work::exploitability` 的路径兼容，避免同一闭集两处定义。
+pub use crate::sensitivity::{exploitability, impact_scope};
+
+/// 单元的来源（D8 闭集）：知识库策展 or 按主机配置物化。
+pub mod unit_origin {
+    pub const CURATED: &str = "curated";
+    pub const HOST_CONFIG: &str = "host_config";
+    pub const ALL: &[&str] = &[CURATED, HOST_CONFIG];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
 }
 
 /// 外部系统采集唯一支持的 `target`：端点**只能**来自 agent 本机自探。
@@ -404,6 +1223,23 @@ impl CollectionSourceKind {
             Self::HostFlow => "HostFlow",
             Self::InterfaceFlow => "InterfaceFlow",
             Self::WatchFlow => "WatchFlow",
+        }
+    }
+
+    /// 这条来源形态对应的内容形态（轴 A；来源 kind → `ContentKind` 的闭集映射，D3）。
+    ///
+    /// 不再用「`metric_domain()` 是否为空」推断日志/流：来源自身声明内容形态。
+    pub const fn content_kind(self) -> &'static str {
+        match self {
+            Self::FileGlob | Self::Exporter | Self::UnifiedLogPredicate => content_kind::LOGS,
+            Self::MetricInterval
+            | Self::KafkaCluster
+            | Self::MysqlInstance
+            | Self::PostgresInstance
+            | Self::DorisCluster
+            | Self::KeyProcessMetrics
+            | Self::ContainerMetrics => content_kind::METRICS,
+            Self::HostFlow | Self::InterfaceFlow | Self::WatchFlow => content_kind::FLOW_RECORDS,
         }
     }
 
@@ -1098,6 +1934,30 @@ impl WorkSpec {
         serde_json::to_string(self)
     }
 
+    /// 解析任意版本的 `WorkSpec`（v1 平铺或 v2 强类型），统一转成内存里的 v1 形状。
+    ///
+    /// 用途：消费方（agentd apply、网关 scope 对比）只需一份旧执行路径，
+    /// 版本协商已保证它收到的版本在能力范围内。
+    pub fn parse_any(spec: &str) -> Result<Self, WorkSpecError> {
+        let value: serde_json::Value = serde_json::from_str(spec)?;
+        if value.get("schema_version").is_some() {
+            Ok(WorkSpecV2::parse(spec)?.to_v1())
+        } else {
+            Ok(serde_json::from_str(spec)?)
+        }
+    }
+
+    /// 按协商出的 schema 版本编码（`v2` 转强类型；`v1` 平铺；未知版本拒绝）。
+    pub fn encode_for_schema(&self, schema_version: &str) -> Result<String, WorkSpecError> {
+        match schema_version {
+            WORK_SPEC_SCHEMA_VERSION_V2 => self.to_v2()?.encode(),
+            WORK_SPEC_SCHEMA_VERSION_V1 => Ok(self.encode()?),
+            other => Err(WorkSpecError::schema(format!(
+                "未知 WorkSpec schema 版本 {other:?}（允许：{WORK_SPEC_SCHEMA_VERSIONS:?}）"
+            ))),
+        }
+    }
+
     /// 周期类来源声明的间隔（秒）：取所有 `MetricInterval` 里最密的那一个。
     ///
     /// 取最密而不是取第一个：一份工作里若有两个指标单元，采慢的那个会
@@ -1111,7 +1971,7 @@ impl WorkSpec {
             .min()
     }
 
-    /// 是否要采日志（有 `collect_logs` 单元）。
+    /// 是否要采日志（有 `collect_logs` 单元；旧流单元兼容期也算）。
     pub fn collects_logs(&self) -> bool {
         self.units
             .iter()
@@ -2500,6 +3360,181 @@ mod tests {
         assert_eq!(all_bad.metric_interval_seconds(), None);
     }
 
+    // ── WorkSpec v2（D5）──
+
+    fn unit_with_source(source: WorkSpecSource) -> WorkSpecUnit {
+        WorkSpecUnit {
+            unit_id: "u".to_string(),
+            capability: "collect_logs".to_string(),
+            rule_ref: String::new(),
+            requires_privilege: String::new(),
+            sources: vec![source],
+        }
+    }
+
+    #[test]
+    fn v2_spec_is_explicit_and_kind_tagged() {
+        let v2 = spec().to_v2().expect("v1 spec upgrades to v2");
+        assert_eq!(v2.schema_version, WORK_SPEC_SCHEMA_VERSION_V2);
+        assert_eq!(
+            v2.units[0].sources[0],
+            WorkSpecSourceV2::MetricInterval {
+                interval: "15s".to_string()
+            }
+        );
+        assert_eq!(
+            v2.units[1].sources[0],
+            WorkSpecSourceV2::Exporter {
+                id: "sqlite-snapshot(TCC.db)".to_string(),
+                arg: None
+            }
+        );
+        assert_eq!(v2.units[1].sources[1].content_kind(), content_kind::LOGS);
+        assert_eq!(v2.units[1].sources[1].kind_name(), "FileGlob");
+
+        let encoded = v2.encode().expect("encode v2");
+        assert!(encoded.contains(r#""schema_version":"v2""#), "{encoded}");
+        assert!(encoded.contains(r#""kind":"FileGlob""#), "{encoded}");
+        let decoded = WorkSpecV2::parse(&encoded).expect("parse v2");
+        assert_eq!(decoded, v2);
+        assert_eq!(decoded.to_v1(), spec());
+        assert_eq!(WorkSpec::from_v2(&decoded), spec());
+
+        // schema_version 必须显式为 v2，不能把 v1 载荷冒充 v2。
+        let wrong = encoded.replace(r#""schema_version":"v2""#, r#""schema_version":"v1""#);
+        assert!(WorkSpecV2::parse(&wrong).is_err());
+
+        // 消费方按能力协商后的版本解析：v1/v2 都还原为同一份内存形状。
+        assert_eq!(WorkSpec::parse_any(&encoded).expect("v2 any"), spec());
+        let v1_encoded = spec().encode().expect("v1 encode");
+        assert_eq!(WorkSpec::parse_any(&v1_encoded).expect("v1 any"), spec());
+        assert_eq!(
+            spec()
+                .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V2)
+                .expect("encode v2"),
+            encoded
+        );
+        assert_eq!(
+            spec()
+                .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V1)
+                .expect("encode v1"),
+            v1_encoded
+        );
+    }
+
+    #[test]
+    fn v2_sources_reject_cross_kind_parameters() {
+        // MetricInterval 不允许带 FileGlob 的 multiline（旧 v1 里能构造，v2 拒绝）。
+        let bad = r#"{"schema_version":"v2","units":[{"unit_id":"u","capability":"collect_metrics","sources":[{"kind":"MetricInterval","interval":"15s","multiline":"none"}]}]}"#;
+        assert!(WorkSpecV2::parse(bad).is_err());
+        // 自动目标类在 v2 不带 target（"只能 auto" 由类型保证）。
+        let bad2 = r#"{"schema_version":"v2","units":[{"unit_id":"u","capability":"collect_flows","sources":[{"kind":"HostFlow","target":"auto"}]}]}"#;
+        assert!(WorkSpecV2::parse(bad2).is_err());
+
+        let mut with_multiline = source("MetricInterval", "15s", "indented");
+        assert!(
+            WorkSpec {
+                units: vec![unit_with_source(with_multiline.clone())]
+            }
+            .to_v2()
+            .is_err()
+        );
+        with_multiline.multiline = "none".to_string();
+        assert!(
+            WorkSpec {
+                units: vec![unit_with_source(with_multiline)]
+            }
+            .to_v2()
+            .is_ok()
+        );
+
+        // 自探目标只认空/auto：显式地址进不了 v2。
+        assert!(
+            WorkSpec {
+                units: vec![unit_with_source(source(
+                    "KafkaCluster",
+                    "10.0.0.5:9092",
+                    "none"
+                ))]
+            }
+            .to_v2()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_sources_round_trip_every_kind() {
+        let cases = [
+            ("FileGlob", "/var/log/a.log"),
+            ("Exporter", "dmesg:panic"),
+            ("UnifiedLogPredicate", "com.apple.alf"),
+            ("MetricInterval", "15s"),
+            ("KafkaCluster", "auto"),
+            ("MysqlInstance", "auto"),
+            ("PostgresInstance", ""),
+            ("DorisCluster", "auto"),
+            ("KeyProcessMetrics", "unit:redis|exe:redis-server"),
+            ("ContainerMetrics", "auto"),
+            ("HostFlow", "auto"),
+            ("InterfaceFlow", "platform"),
+            ("InterfaceFlow", "iface:eth0"),
+            ("WatchFlow", "rule:r1|cidr:10.0.0.0/8|port:22"),
+        ];
+        for (kind, target) in cases {
+            let v1 = WorkSpec {
+                units: vec![unit_with_source(source(kind, target, "none"))],
+            };
+            let v2 = v1.to_v2().unwrap_or_else(|err| panic!("{kind}: {err}"));
+            assert_eq!(v2.units[0].sources.len(), 1);
+            // 同时验证 JSON 往返（不仅内存形状）。
+            let encoded = v2.encode().unwrap_or_else(|err| panic!("{kind}: {err}"));
+            let decoded = WorkSpecV2::parse(&encoded).unwrap_or_else(|err| panic!("{kind}: {err}"));
+            assert_eq!(decoded, v2, "{kind}: v2 JSON round-trip");
+            let back = decoded.to_v1();
+            assert_eq!(back.units[0].sources[0].kind, kind);
+            // 自动目标类在 v2 里没有 target；降级回 v1 用 `auto` 表示。
+            match kind {
+                "KafkaCluster" | "MysqlInstance" | "PostgresInstance" | "DorisCluster"
+                | "ContainerMetrics" | "HostFlow" => {
+                    assert_eq!(back.units[0].sources[0].target, "auto", "{kind}")
+                }
+                _ => assert_eq!(back.units[0].sources[0].target, target, "{kind}"),
+            }
+        }
+
+        // 自探目标类在 v2 JSON 里不允许出现 target（类型本身保证）。
+        for kind in [
+            "KafkaCluster",
+            "MysqlInstance",
+            "PostgresInstance",
+            "DorisCluster",
+            "ContainerMetrics",
+            "HostFlow",
+        ] {
+            let raw = format!(
+                r#"{{"schema_version":"v2","units":[{{"unit_id":"u","capability":"collect_metrics","sources":[{{"kind":"{kind}","target":"auto"}}]}}]}}"#
+            );
+            assert!(WorkSpecV2::parse(&raw).is_err(), "{kind} 不应携带 target");
+            let v1 = WorkSpec {
+                units: vec![unit_with_source(source(kind, "explicit-target", "none"))],
+            };
+            assert!(v1.to_v2().is_err(), "{kind} 显式 target 应被 to_v2 拒绍");
+        }
+        // Exporter 的 id/arg 在 v2 是拆开的。
+        let v2 = WorkSpec {
+            units: vec![unit_with_source(source("Exporter", "dmesg:panic", "none"))],
+        }
+        .to_v2()
+        .expect("exporter");
+        assert_eq!(
+            v2.units[0].sources[0],
+            WorkSpecSourceV2::Exporter {
+                id: "dmesg".to_string(),
+                arg: Some("panic".to_string())
+            }
+        );
+    }
+
     // ── 采集来源 kind ──
 
     #[test]
@@ -2509,6 +3544,26 @@ mod tests {
         }
         assert_eq!(CollectionSourceKind::parse("kafkacluster"), None);
         assert_eq!(CollectionSourceKind::parse("Nope"), None);
+    }
+
+    #[test]
+    fn every_source_kind_maps_to_a_closed_content_kind_and_capability() {
+        // 来源 kind → ContentKind 是契约闭集映射（D3）：新增 kind 必须同时落到一个形态，
+        // 且该形态必须有可派生的能力名。
+        for kind in CollectionSourceKind::ALL {
+            let content_kind = kind.content_kind();
+            assert!(content_kind::ALL.contains(&content_kind), "{kind:?}");
+            let capability = content_kind::capability_of(content_kind)
+                .unwrap_or_else(|| panic!("形态 {content_kind} 没有派生能力"));
+            assert!(!capability.is_empty(), "{kind:?}");
+            match content_kind {
+                "Logs" => assert_eq!(capability, capability::COLLECT_LOGS),
+                "Metrics" => assert_eq!(capability, capability::COLLECT_METRICS),
+                "FlowRecords" => assert_eq!(capability, capability::COLLECT_FLOWS),
+                other => panic!("未预期的形态 {other}"),
+            }
+        }
+        assert_eq!(content_kind::capability_of("nope"), None);
     }
 
     #[test]
@@ -2998,5 +4053,404 @@ mod tests {
                 .expect("kind")
                 .accepts_target(&source.target)
         );
+    }
+
+    fn standing_work(work_id: &str) -> StandingWork {
+        StandingWork {
+            work_id: work_id.to_string(),
+            agent_id: "a".to_string(),
+            family: "HostMetrics".to_string(),
+            spec: "{}".to_string(),
+            catalog_version: 1,
+            proposal_id: None,
+            plan_version: 1,
+            effective_from: "2026-01-01T00:00:00Z".to_string(),
+            status: "active".to_string(),
+            grant_origin: grant_origin::AUTO_BASELINE.to_string(),
+            spec_origin: spec_origin::HOST_CONFIG.to_string(),
+            updated_by: "auto:baseline".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn standing_work_origin_fields_are_storage_visible_and_wire_projection_omits_them() {
+        let work = standing_work("w");
+        // 存储/导出保留内部来源字段（不再因 skip_serializing 静默丢失）。
+        let json = serde_json::to_string(&work).expect("serialize");
+        assert!(
+            json.contains("\"grant_origin\":\"auto_baseline\""),
+            "{json}"
+        );
+        assert!(json.contains("\"spec_origin\":\"host_config\""), "{json}");
+
+        // 下发给 agentd 的投影仍裁掉这两个字段（旧 agentd deny_unknown_fields）。
+        #[derive(Serialize)]
+        struct GrantLike {
+            #[serde(serialize_with = "serialize_standing_works_wire")]
+            standing: Vec<StandingWork>,
+        }
+        let wire = serde_json::to_value(GrantLike {
+            standing: vec![work.clone()],
+        })
+        .expect("serialize wire");
+        let entry = &wire["standing"][0];
+        assert!(entry.get("grant_origin").is_none(), "{entry}");
+        assert!(entry.get("spec_origin").is_none(), "{entry}");
+        assert_eq!(entry["work_id"], "w");
+        assert_eq!(entry["proposal_id"], serde_json::Value::Null);
+        assert!(work.validate_origins().is_ok());
+        let mut bad = work.clone();
+        bad.grant_origin = "nope".to_string();
+        assert!(bad.validate_origins().is_err());
+        let mut bad = work.clone();
+        bad.spec_origin = "nope".to_string();
+        assert!(bad.validate_origins().is_err());
+        let mut legacy = work.clone();
+        legacy.grant_origin.clear();
+        legacy.spec_origin.clear();
+        assert!(legacy.validate_origins().is_ok());
+
+        let old = r#"{"work_id":"w","agent_id":"a","family":"HostMetrics","spec":"{}","catalog_version":1,"plan_version":1,"effective_from":"t","status":"active","updated_by":"admin","updated_at":"t"}"#;
+        let decoded: StandingWork = serde_json::from_str(old).expect("old payload");
+        assert!(decoded.grant_origin.is_empty());
+        assert!(decoded.spec_origin.is_empty());
+        assert_eq!(
+            grant_origin::from_actor("auto:baseline"),
+            grant_origin::AUTO_BASELINE
+        );
+        assert_eq!(
+            grant_origin::from_actor("key-service"),
+            grant_origin::KEY_SERVICE
+        );
+        assert_eq!(grant_origin::from_actor("template"), grant_origin::TEMPLATE);
+        assert_eq!(grant_origin::from_actor("admin"), grant_origin::ADMIN);
+        assert_eq!(grant_origin::from_actor("unknown"), grant_origin::ADMIN);
+        assert!(grant_origin::is_valid("template"));
+        assert!(grant_origin::is_valid(" admin "));
+        assert!(!grant_origin::is_valid(""));
+        assert!(!grant_origin::is_valid("host_config"));
+        assert!(spec_origin::is_valid("host_config"));
+        assert!(spec_origin::is_valid(" manual "));
+        assert!(!spec_origin::is_valid("auto_baseline"));
+    }
+
+    #[test]
+    fn grant_origin_priority_is_total_and_never_downgrades_the_original_source() {
+        assert_eq!(grant_origin::priority("admin"), 3);
+        assert_eq!(grant_origin::priority("template"), 3);
+        assert_eq!(grant_origin::priority(" key_service "), 2);
+        assert_eq!(grant_origin::priority("auto_baseline"), 1);
+        assert_eq!(grant_origin::priority("unknown"), 0);
+        assert!(
+            grant_origin::priority(grant_origin::ADMIN)
+                > grant_origin::priority(grant_origin::KEY_SERVICE)
+        );
+        assert!(
+            grant_origin::priority(grant_origin::KEY_SERVICE)
+                > grant_origin::priority(grant_origin::AUTO_BASELINE)
+        );
+    }
+
+    #[test]
+    fn selection_basis_round_trips_targets_and_old_payloads_stay_readable() {
+        let basis = SelectionBasis {
+            mode: "template".to_string(),
+            catalog_version: 39,
+            catalog_origin: "Gateway".to_string(),
+            template_id: Some("linux-daily".to_string()),
+            template_version: Some(18),
+            facts_used: vec![SelectionFact {
+                source: "resource".to_string(),
+                key: "container".to_string(),
+                value: "postgres".to_string(),
+            }],
+            selected_units: vec!["linux-container-stdout".to_string()],
+            excluded_units: vec![SelectionExclusion {
+                unit_id: "linux-watch-flow".to_string(),
+                reason_code: "match_unsatisfied".to_string(),
+                condition: Some("installed:nginx".to_string()),
+            }],
+            selected_targets: vec!["postgres".to_string()],
+            excluded_targets: vec![SelectionTargetExclusion {
+                target: "debug".to_string(),
+                reason_code: "match_unsatisfied".to_string(),
+                condition: Some("filters:name_not_in".to_string()),
+            }],
+            required_privileges: vec!["root".to_string()],
+            decided_by: "admin".to_string(),
+            decided_at: "2026-12-19T00:00:00Z".to_string(),
+        };
+        let json = serde_json::to_string(&basis).expect("serialize");
+        assert!(
+            json.contains("\"selected_targets\":[\"postgres\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"excluded_targets\""), "{json}");
+        let decoded: SelectionBasis = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, basis);
+
+        // 旧网关快照没有目标级字段：可读，且空列表不序列化（字节兼容）。
+        let old =
+            r#"{"mode":"template","catalog_version":1,"decided_at":"t","decided_by":"admin"}"#;
+        let decoded: SelectionBasis = serde_json::from_str(old).expect("old basis");
+        assert!(decoded.selected_targets.is_empty());
+        assert!(decoded.excluded_targets.is_empty());
+        let empty_json = serde_json::to_string(&decoded).expect("serialize old");
+        assert!(!empty_json.contains("selected_targets"), "{empty_json}");
+        assert!(!empty_json.contains("excluded_targets"), "{empty_json}");
+
+        // 字段漂移必须响。
+        let drifted = r#"{"mode":"template","catalog_version":1,"decided_at":"t","decided_by":"admin","targets":[]}"#;
+        assert!(serde_json::from_str::<SelectionBasis>(drifted).is_err());
+    }
+
+    #[test]
+    fn v2_file_glob_round_trips_all_parameters() {
+        let v1 = WorkSpec {
+            units: vec![unit_with_source(WorkSpecSource {
+                kind: "FileGlob".to_string(),
+                target: "/var/log/containers/*.log".to_string(),
+                multiline: "indented".to_string(),
+                exclude_globs: vec!["/var/log/containers/debug-*.log".to_string()],
+                suffixes: vec![".log".to_string()],
+                filters: ContainerFilters {
+                    namespace_in: vec!["prod".to_string()],
+                    pod_not_in: vec!["debug-pod".to_string()],
+                    name_in: vec!["postgres".to_string()],
+                    name_not_in: vec!["fluent-bit".to_string()],
+                },
+                drop_if_contains: vec!["healthcheck".to_string()],
+            })],
+        };
+        let v2 = v1.to_v2().expect("to v2");
+        let encoded = v2.encode().expect("encode");
+        let decoded = WorkSpecV2::parse(&encoded).expect("parse");
+        assert_eq!(decoded, v2);
+        assert_eq!(decoded.to_v1(), v1);
+    }
+
+    #[test]
+    fn v2_rejects_file_glob_only_options_on_other_kinds() {
+        let mut source = source("Exporter", "dmesg:panic", "none");
+        for mutate in [
+            |source: &mut WorkSpecSource| source.multiline = "indented".to_string(),
+            |source: &mut WorkSpecSource| source.exclude_globs = vec!["x".to_string()],
+            |source: &mut WorkSpecSource| source.suffixes = vec![".log".to_string()],
+            |source: &mut WorkSpecSource| source.filters.namespace_in = vec!["prod".to_string()],
+            |source: &mut WorkSpecSource| source.drop_if_contains = vec!["noise".to_string()],
+        ] {
+            let mut candidate = source.clone();
+            mutate(&mut candidate);
+            assert!(
+                WorkSpec {
+                    units: vec![unit_with_source(candidate)]
+                }
+                .to_v2()
+                .is_err(),
+                "FileGlob 专属参数不能挂到 {source:?}"
+            );
+        }
+        source.multiline = "none".to_string();
+        assert!(
+            WorkSpec {
+                units: vec![unit_with_source(source)]
+            }
+            .to_v2()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn work_spec_schema_versions_reject_unknown_and_parse_any_stays_strict() {
+        let v1 = spec();
+        assert_eq!(
+            WORK_SPEC_SCHEMA_VERSIONS,
+            &[WORK_SPEC_SCHEMA_VERSION_V1, WORK_SPEC_SCHEMA_VERSION_V2]
+        );
+        assert!(v1.encode_for_schema("v3").is_err());
+        assert!(v1.encode_for_schema("V2").is_err());
+        assert!(WorkSpec::parse_any(r#"{"schema_version":"v3","units":[]}"#).is_err());
+        assert!(WorkSpec::parse_any(r#"{"schema_version":"v2","units":[],"extra":1}"#).is_err());
+        assert!(WorkSpec::parse_any(r#"{"units":[],"extra":1}"#).is_err());
+        // v2 必须显式给 schema_version=v2。
+        assert!(WorkSpecV2::parse(r#"{"units":[]}"#).is_err());
+    }
+
+    #[test]
+    fn v2_kind_names_and_content_kinds_agree_with_collection_source_kind() {
+        let v2_variants = [
+            WorkSpecSourceV2::FileGlob {
+                target: "/var/log/a.log".to_string(),
+                multiline: "none".to_string(),
+                exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
+                filters: ContainerFilters::default(),
+                drop_if_contains: Vec::new(),
+            },
+            WorkSpecSourceV2::Exporter {
+                id: "dmesg".to_string(),
+                arg: None,
+            },
+            WorkSpecSourceV2::UnifiedLogPredicate {
+                predicate: "x".to_string(),
+            },
+            WorkSpecSourceV2::MetricInterval {
+                interval: "15s".to_string(),
+            },
+            WorkSpecSourceV2::KafkaCluster {},
+            WorkSpecSourceV2::MysqlInstance {},
+            WorkSpecSourceV2::PostgresInstance {},
+            WorkSpecSourceV2::DorisCluster {},
+            WorkSpecSourceV2::KeyProcessMetrics {
+                target: "unit:redis".to_string(),
+            },
+            WorkSpecSourceV2::ContainerMetrics {},
+            WorkSpecSourceV2::HostFlow {},
+            WorkSpecSourceV2::InterfaceFlow {
+                target: "platform".to_string(),
+            },
+            WorkSpecSourceV2::WatchFlow {
+                target: "rule:r1|cidr:10.0.0.0/8|port:22".to_string(),
+            },
+        ];
+        assert_eq!(v2_variants.len(), CollectionSourceKind::ALL.len());
+        for variant in v2_variants {
+            let kind = CollectionSourceKind::parse(variant.kind_name())
+                .unwrap_or_else(|| panic!("unknown kind {}", variant.kind_name()));
+            assert_eq!(kind.as_str(), variant.kind_name());
+            assert_eq!(kind.content_kind(), variant.content_kind());
+        }
+    }
+
+    #[test]
+    fn orthogonal_closed_sets_match_the_documented_values() {
+        assert_eq!(content_kind::ALL, &["Logs", "Metrics", "FlowRecords"]);
+        assert_eq!(
+            collection_scope::ALL,
+            &["host", "container", "service_instance"]
+        );
+        assert_eq!(unit_origin::ALL, &["curated", "host_config"]);
+        assert_eq!(capability::COLLECT_FLOWS, "collect_flows");
+        assert_eq!(
+            content_kind::capability_of(content_kind::LOGS),
+            Some(capability::COLLECT_LOGS)
+        );
+        assert_eq!(
+            content_kind::capability_of(content_kind::METRICS),
+            Some(capability::COLLECT_METRICS)
+        );
+        assert_eq!(
+            content_kind::capability_of(content_kind::FLOW_RECORDS),
+            Some(capability::COLLECT_FLOWS)
+        );
+        assert_eq!(content_kind::capability_of("logs"), None);
+        // work::impact_scope / exploitability 是 sensitivity 的兼容重导出（单一真源）。
+        assert_eq!(impact_scope::ALL, crate::sensitivity::impact_scope::ALL);
+        assert_eq!(exploitability::ALL, crate::sensitivity::exploitability::ALL);
+    }
+
+    #[test]
+    fn closed_set_validators_reject_unknown_values() {
+        assert!(content_kind::is_valid("Logs"));
+        assert!(!content_kind::is_valid("logs"));
+        assert!(collection_scope::is_valid("service_instance"));
+        assert!(!collection_scope::is_valid("service"));
+        assert!(unit_origin::is_valid("host_config"));
+        assert!(!unit_origin::is_valid(""));
+        assert!(capability::is_valid("collect_flows"));
+        assert!(!capability::is_valid("flows"));
+        assert!(selection_mode::is_valid("derived"));
+        assert!(selection_mode::is_valid(" manual "));
+        assert!(!selection_mode::is_valid("Manual"));
+        assert!(catalog_origin::is_valid("Gateway"));
+        assert!(!catalog_origin::is_valid("gateway"));
+        assert!(selection_fact_source::is_valid("declaration"));
+        assert!(!selection_fact_source::is_valid("unknown"));
+    }
+
+    #[test]
+    fn selection_basis_validate_checks_every_closed_set_field_and_nested_item() {
+        let basis = SelectionBasis {
+            mode: selection_mode::TEMPLATE.to_string(),
+            catalog_version: 39,
+            catalog_origin: catalog_origin::GATEWAY.to_string(),
+            template_id: Some("linux-daily".to_string()),
+            template_version: Some(18),
+            facts_used: vec![SelectionFact {
+                source: selection_fact_source::RESOURCE.to_string(),
+                key: "container".to_string(),
+                value: "postgres".to_string(),
+            }],
+            selected_units: vec!["u".to_string()],
+            excluded_units: vec![SelectionExclusion {
+                unit_id: "u2".to_string(),
+                reason_code: crate::local_work::collection_reason_kind::MATCH_UNSATISFIED
+                    .to_string(),
+                condition: Some("installed:x".to_string()),
+            }],
+            selected_targets: vec!["postgres".to_string()],
+            excluded_targets: vec![SelectionTargetExclusion {
+                target: "debug".to_string(),
+                reason_code: crate::local_work::collection_reason_kind::MATCH_UNSATISFIED
+                    .to_string(),
+                condition: Some("filters:name_not_in".to_string()),
+            }],
+            required_privileges: vec!["root".to_string()],
+            decided_by: "admin".to_string(),
+            decided_at: "t".to_string(),
+        };
+        assert!(basis.validate().is_ok());
+
+        let mut bad = basis.clone();
+        bad.mode = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        bad.catalog_origin = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        // 关键：空 catalog_origin = 旧快照，仍允许。
+        let mut legacy = basis.clone();
+        legacy.catalog_origin.clear();
+        assert!(legacy.validate().is_ok());
+
+        let mut bad = basis.clone();
+        bad.facts_used[0].source = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        bad.excluded_units[0].reason_code = "platform_mismatch".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        bad.excluded_targets[0].reason_code = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = basis.clone();
+        bad.excluded_targets[0].target.clear();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn work_spec_errors_distinguish_json_from_schema_errors() {
+        assert!(matches!(
+            WorkSpecV2::parse("{"),
+            Err(WorkSpecError::Json(_))
+        ));
+        let wrong_version = r#"{"schema_version":"v1","units":[]}"#;
+        assert!(matches!(
+            WorkSpecV2::parse(wrong_version),
+            Err(WorkSpecError::Schema(_))
+        ));
+        let bad_source = WorkSpec {
+            units: vec![unit_with_source(source(
+                "MetricInterval",
+                "15s",
+                "indented",
+            ))],
+        };
+        assert!(matches!(bad_source.to_v2(), Err(WorkSpecError::Schema(_))));
+        assert!(matches!(
+            spec().encode_for_schema("v3"),
+            Err(WorkSpecError::Schema(_))
+        ));
+        // 类型层错误也带人话，便于日志定位。
+        assert!(!WorkSpecError::schema("bad").to_string().is_empty());
     }
 }

@@ -3,6 +3,35 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.21.0] - 2026-12-19
+
+### 新增
+
+- **采集正交化契约（D3–D9）**：
+  - 内容形态闭集 `content_kind`（`Logs` / `Metrics` / `FlowRecords`）与 `collect_flows` 能力；
+    采集作用域 `collection_scope`（`host` / `container` / `service_instance`）与单元来源
+    `unit_origin`（`curated` / `host_config`）。
+  - `WorkSpecV2`（显式类型化来源）与 `WorkSpec` schema 版本协商（`v1` / `v2`）；
+    `WorkSpec::parse_any` / `encode_for_schema` 兼容新旧两版，`WorkSpecError` 区分 JSON 与 schema 错误。
+  - 选中依据 `SelectionBasis` / `SelectionFact` / `SelectionExclusion` / `SelectionTargetExclusion`；
+    `StandingWork` 增加 `grant_origin` / `spec_origin`（存储/管理面可见，下发 agentd 经
+    `serialize_standing_works_wire` 裁剪，线格式不变）。
+  - 采集敏感度两维模型 `sensitivity`：`impact_scope` × `exploitability` 的 3×3 策略档推导、
+    混合内容取最严，以及调查/证据旧 6 档的单向兼容映射。
+- **`LogsCapabilities` 能力字段**：`content_kinds` / `work_spec_schema_versions` 及 `validate()`。
+- **本机采集结果扩展**：`AgentLocalCollectionTarget` 与 `AgentLocalCollection.collection_targets`，
+  并补充 `CollectionReason` / `AgentLocalCollection` / `AgentLocalCollectionTarget` 的闭集校验。
+
+### 变更
+
+- 采集来源与状态闭集统一提供 `is_valid()` / `validate()`；`WorkSpecSourceV2` 统一通过
+  `source_kind()` 派生线上 kind 名称，消除重复映射。
+
+### 兼容性
+
+- `WorkSpec` 解析/编码错误类型改为 `WorkSpecError`，对错误类型做匹配的消费方需同步。
+- 新增结构体字段（如 `StandingWork` / `AgentLocalCollection`），直接构造结构体的消费方需补齐字段。
+
 ## [0.20.0] - 2026-12-18
 
 ### 新增

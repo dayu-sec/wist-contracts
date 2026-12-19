@@ -98,6 +98,72 @@ pub struct CollectionReason {
     pub detail: String,
 }
 
+impl CollectionReason {
+    /// 校验原因码在 canonical 闭集内。
+    pub fn validate(&self) -> Result<(), String> {
+        if !collection_reason_kind::is_valid(&self.kind) {
+            return Err(format!(
+                "CollectionReason.kind {:?} 不在 canonical 闭集",
+                self.kind
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AgentLocalCollectionTarget {
+    /// 校验逐目标结果字段。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.target_ref.trim().is_empty() {
+            return Err("AgentLocalCollectionTarget.target_ref 不能为空".to_string());
+        }
+        if !collection_target_status::is_valid(&self.status) {
+            return Err(format!(
+                "AgentLocalCollectionTarget.status {:?} 不在闭集 {:?}",
+                self.status,
+                collection_target_status::ALL
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AgentLocalCollection {
+    /// 校验运行时结果模型：空值仅用于旧 agentd 兼容；非空必须在闭集内。
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.status.trim().is_empty() && !collection_status::is_valid(&self.status) {
+            return Err(format!(
+                "AgentLocalCollection.status {:?} 不在闭集 {:?}",
+                self.status,
+                collection_status::ALL
+            ));
+        }
+        if !self.prerequisites.trim().is_empty()
+            && !collection_prerequisites::is_valid(&self.prerequisites)
+        {
+            return Err(format!(
+                "AgentLocalCollection.prerequisites {:?} 不在闭集 {:?}",
+                self.prerequisites,
+                collection_prerequisites::ALL
+            ));
+        }
+        if !self.result.trim().is_empty() && !collection_result::is_valid(&self.result) {
+            return Err(format!(
+                "AgentLocalCollection.result {:?} 不在闭集 {:?}",
+                self.result,
+                collection_result::ALL
+            ));
+        }
+        for reason in &self.reasons {
+            reason.validate()?;
+        }
+        for target in &self.targets {
+            target.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// [`AgentLocalCollection::prerequisites`] 的取值（闭集）。
 pub mod collection_prerequisites {
     /// 工具、依赖、来源、目标都已具备。
@@ -106,6 +172,10 @@ pub mod collection_prerequisites {
     pub const BLOCKED: &str = "blocked";
 
     pub const ALL: &[&str] = &[READY, BLOCKED];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
 }
 
 /// [`AgentLocalCollection::result`] 的取值（闭集）。
@@ -122,9 +192,28 @@ pub mod collection_result {
     pub const PENDING: &str = "pending";
 
     pub const ALL: &[&str] = &[SUCCESS, PARTIAL, FAILURE, CANCELLED, PENDING];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
 }
 
-/// [`CollectionReason::kind`] 的取值（闭集）。
+/// [`AgentLocalCollectionTarget::status`] 的取值（闭集）。
+pub mod collection_target_status {
+    pub const SUCCEEDED: &str = "succeeded";
+    pub const FAILED: &str = "failed";
+    pub const PENDING: &str = "pending";
+    pub const ALL: &[&str] = &[SUCCEEDED, FAILED, PENDING];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
+}
+
+/// [`CollectionReason::kind`] 的取值（闭集；D10 单一 canonical 闭集）。
+///
+/// 同时覆盖运行时（agentd 观测）与预检/选中排除（gateway 展开）：后者经同一闭集
+/// 进入前端/接口，不再另造同义词。
 pub mod collection_reason_kind {
     pub const MISSING_TOOL: &str = "missing_tool";
     pub const MISSING_DEPENDENCY: &str = "missing_dependency";
@@ -177,6 +266,20 @@ pub mod collection_reason_kind {
     /// 后者要提权。混用会让排障方向完全反过来。
     pub const SHARING_VIOLATION: &str = "sharing_violation";
 
+    // ── 预检 / 选中排除（D10 canonical，非运行时观测）─────────────────────
+    /// 该面的单元还没 `active`（策展进度问题，不是本机失败）。
+    pub const COLLECT_NOT_READY: &str = "collect_not_ready";
+    /// 本机 agentd 版本低于单元要求的最低版本。
+    pub const AGENT_TOO_OLD: &str = "agent_too_old";
+    /// `match` 条件判为不满足（本机确实不需要/没有）。
+    pub const MATCH_UNSATISFIED: &str = "match_unsatisfied";
+    /// 事实没采到，无法判定（未探测 ≠ 不满足）。
+    pub const FACT_NOT_COLLECTED: &str = "fact_not_collected";
+    /// 路径/文件不可读（权限不足/探测为不可读）。
+    pub const UNREADABLE: &str = "unreadable";
+    /// 服务存在，但未解析到可用日志目录/来源。
+    pub const SOURCE_NOT_RESOLVED: &str = "source_not_resolved";
+
     pub const ALL: &[&str] = &[
         MISSING_TOOL,
         MISSING_DEPENDENCY,
@@ -200,7 +303,17 @@ pub mod collection_reason_kind {
         CHANNEL_DISABLED,
         PROTECTED_PROCESS,
         SHARING_VIOLATION,
+        COLLECT_NOT_READY,
+        AGENT_TOO_OLD,
+        MATCH_UNSATISFIED,
+        FACT_NOT_COLLECTED,
+        UNREADABLE,
+        SOURCE_NOT_RESOLVED,
     ];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
 }
 
 /// **兼容字段（滚动升级期）**：旧 [`AgentLocalCollection::status`] 的取值（闭集）。
@@ -214,6 +327,10 @@ pub mod collection_status {
     pub const PAUSED: &str = "paused";
 
     pub const ALL: &[&str] = &[OK, DEGRADED, FAILED, UNKNOWN, PAUSED];
+
+    pub fn is_valid(value: &str) -> bool {
+        ALL.contains(&value.trim())
+    }
 }
 
 /// 一份**常驻工作**在本机的样子。
@@ -480,6 +597,20 @@ mod tests {
                 "{expected} 必须在闭集里：Windows 采集面用它区分「没权限」与「永远不会有」"
             );
         }
+        // 预检/选中排除的 canonical 值（D10）：缺一个就会在页面/接口里各造同义词。
+        for expected in [
+            "collect_not_ready",
+            "agent_too_old",
+            "match_unsatisfied",
+            "fact_not_collected",
+            "unreadable",
+            "source_not_resolved",
+        ] {
+            assert!(
+                collection_reason_kind::ALL.contains(&expected),
+                "{expected} 必须在 canonical 闭集里（预检/选中排除同源）"
+            );
+        }
     }
 
     #[test]
@@ -501,5 +632,56 @@ mod tests {
         for expected in ["ok", "degraded", "failed", "unknown", "paused"] {
             assert!(all.contains(&expected), "缺少状态 {expected}");
         }
+    }
+
+    #[test]
+    fn local_collection_validate_checks_prerequisites_result_reasons_and_targets() {
+        let valid = AgentLocalCollection {
+            prerequisites: collection_prerequisites::READY.to_string(),
+            result: collection_result::PARTIAL.to_string(),
+            reasons: vec![CollectionReason {
+                kind: collection_reason_kind::TRUNCATED.to_string(),
+                subject: "input".to_string(),
+                detail: String::new(),
+            }],
+            observed_at: "t".to_string(),
+            status: String::new(),
+            detail: String::new(),
+            targets: vec![AgentLocalCollectionTarget {
+                target_ref: "pg:127.0.0.1:5432".to_string(),
+                resource_ref: String::new(),
+                status: collection_target_status::SUCCEEDED.to_string(),
+                last_error: None,
+            }],
+        };
+        assert!(valid.validate().is_ok());
+
+        // 旧 agentd 的 status/detail 口径：prerequisites/result 空串合法。
+        let legacy = AgentLocalCollection {
+            prerequisites: String::new(),
+            result: String::new(),
+            observed_at: "t".to_string(),
+            ..valid.clone()
+        };
+        assert!(legacy.validate().is_ok());
+        // 但只有 reasons/targets 仍会校验。
+        let mut bad = legacy.clone();
+        bad.reasons[0].kind = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = valid.clone();
+        bad.targets[0].status = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = valid.clone();
+        bad.result = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = valid.clone();
+        bad.prerequisites = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = valid.clone();
+        bad.status = "bogus".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = valid;
+        bad.targets[0].target_ref.clear();
+        assert!(bad.validate().is_err());
     }
 }

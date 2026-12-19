@@ -23,6 +23,7 @@ pub mod investigation;
 pub mod key_service;
 pub mod local_work;
 pub mod nic_flow;
+pub mod sensitivity;
 pub mod telemetry_record;
 pub mod watch_flow_rule;
 pub mod work;
