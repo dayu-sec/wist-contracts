@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.23.1] - 2026-12-20
+
+**采集产物来源必填与敏感度保守默认（P1 收口）。**
+
+### 新增
+
+- `TelemetryRecord` / `DataFrame` 增加 `validate_origin()` / `has_origin()` 与
+  `validate_origin_fields()`（D8 配套）：采集产物必须携带非空 `family` / `unit`；
+  旧 spool / 旧帧仍按 `#[serde(default)]` 兼容读取。
+- `TelemetryRecord::effective_sensitivity()` / `DataFrame::effective_sensitivity()`：产物未携带敏感度时回落到保守默认
+  `(organization, high_cost)` → `restricted`（D9）。
+- `UnitSensitivity::from_dims()` / `conservative()`：按两维归一化并派生 `policy_tier`；
+  `conservative()` 的 `redaction_groups` 留空，由数据面按策略表查。
+
+### 兼容性
+
+- 纯加性 API 与文档；旧报文解析行为不变。
+
 ## [0.23.0] - 2026-12-20
 
 **采集敏感度 v3 契约与采集结果/授权模型收尾（D5/D6/D9/D10）。**

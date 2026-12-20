@@ -21,8 +21,9 @@ pub struct TelemetryRecord {
     ///
     /// 为什么要有它：正文规则没写时，`category` 恒为泛化的 `agent.log`，于是
     /// 「这条来自哪个面」在数据里**没有位置** —— 两个面（如 launchd 与 wifi）一起跑就分不出来。
-    /// 空串 = 这条不是平台派活来的（本机运维手工加的输入），本身就是有用的信息。
-    /// 旧数据（或旧 spool 文件）无此字段时反序列化为空串。
+    ///
+    /// **采集产物必填（D8 配套）**：新产物必须非空（用 [`Self::validate_origin`] 校验）；
+    /// 旧 spool / 旧帧缺字段时仍 `#[serde(default)]` 解成空串，只是兼容读取，不是合法的新产物。
     #[serde(default)]
     pub family: String,
     #[serde(default)]
@@ -46,7 +47,7 @@ pub struct TelemetryRecord {
     ///
     /// 为什么要有它：k8s 侧的 pod/ns/container 编码在**文件名**里，而 Docker 侧文件名只有
     /// 容器 id —— 不把名字带上，数据面就只能看到一串 64 位十六进制。
-    /// **加性字段**：旧 spool / 旧帧没有它，解成 `None`；本机手工输入也没有。
+    /// **加性字段**：旧 spool / 旧帧没有它，解成 `None`；非采集通道也没有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerRef>,
     /// 网关在 `WorkSpec v3` 上算好的有效敏感度元数据（D9/P6）。
@@ -100,6 +101,24 @@ pub struct PodLogRef {
     pub log_path: String,
     #[serde(default)]
     pub container: ContainerRef,
+}
+
+/// 校验采集产物的来源字段（family / unit 必须非空；D8 配套）。
+///
+/// 空串只允许出现在旧的已序列化数据与**非采集帧**里（事实 / 发现 / 调查 / 限时观测 /
+/// agent 自观测），不能作为新的采集产物。
+pub fn validate_origin_fields(owner: &str, family: &str, unit: &str) -> Result<(), String> {
+    if family.trim().is_empty() {
+        return Err(format!(
+            "{owner}.family 不能为空（采集产物必须带 family/unit）"
+        ));
+    }
+    if unit.trim().is_empty() {
+        return Err(format!(
+            "{owner}.unit 不能为空（采集产物必须带 family/unit）"
+        ));
+    }
+    Ok(())
 }
 
 impl TelemetryRecord {
@@ -166,6 +185,23 @@ impl TelemetryRecord {
         self.sensitivity = sensitivity;
         self
     }
+
+    /// 是否携带非空的来源身份（采集面 + 目录单元）。
+    pub fn has_origin(&self) -> bool {
+        !self.family.trim().is_empty() && !self.unit.trim().is_empty()
+    }
+
+    /// 校验采集产物必须携带非空 `family` / `unit`（D8 配套）。
+    pub fn validate_origin(&self) -> Result<(), String> {
+        validate_origin_fields("TelemetryRecord", &self.family, &self.unit)
+    }
+
+    /// 产物携带的有效敏感度；旧产物缺省时按保守默认 `(organization, high_cost)` 推导（D9）。
+    pub fn effective_sensitivity(&self) -> UnitSensitivity {
+        self.sensitivity
+            .clone()
+            .unwrap_or_else(UnitSensitivity::conservative)
+    }
 }
 
 /// 数据帧信封（数据平面 TCP 帧的 JSON 信封部分，短名）。
@@ -176,8 +212,9 @@ impl TelemetryRecord {
 /// 字段用 `#[serde(rename)]` 映射线上短名；`agent` 向后兼容（缺省为空串）。
 ///
 /// `family` / `unit`：**采集面**（闭集，见 `doc/design/center/collection-families.md`）
-/// 与目录单元 id。**空则不出现在帧里** —— 这样本机手工输入与旧帧逐字节不变，
-/// 数据面用 `opt(...)` 读也就有了明确语义（读不到 = 不是派活来的）。
+/// 与目录单元 id。**空则不出现在帧里** —— 旧帧逐字节不变；事实 / 发现 / 调查 / 限时观测 /
+/// agent 自观测这些**非采集面产物**本来就没有这两个字段。
+/// 采集产物帧（日志 / 采集域指标 / 常驻流）必须非空（[`Self::validate_origin`]，D8 配套）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataFrame {
     #[serde(rename = "schema")]
@@ -324,6 +361,23 @@ impl DataFrame {
         self.sensitivity = sensitivity;
         self
     }
+
+    /// 是否携带非空的来源身份（采集面 + 目录单元）。
+    pub fn has_origin(&self) -> bool {
+        !self.family.trim().is_empty() && !self.unit.trim().is_empty()
+    }
+
+    /// 校验采集帧必须携带非空 `family` / `unit`（只适用于采集产物帧，D8 配套）。
+    pub fn validate_origin(&self) -> Result<(), String> {
+        validate_origin_fields("DataFrame", &self.family, &self.unit)
+    }
+
+    /// 帧携带的有效敏感度；旧帧缺省时按保守默认 `(organization, high_cost)` 推导（D9）。
+    pub fn effective_sensitivity(&self) -> UnitSensitivity {
+        self.sensitivity
+            .clone()
+            .unwrap_or_else(UnitSensitivity::conservative)
+    }
 }
 
 #[cfg(test)]
@@ -381,8 +435,8 @@ mod tests {
 
     #[test]
     fn data_frame_carries_the_origin_and_omits_it_when_unknown() {
-        // 空的面/单元**不出现这个键**：本机手工输入与旧帧逐字节不变，
-        // 数据面用 `opt(...)` 读也就有明确语义（读不到 = 不是派活来的）。
+        // 空的面/单元**不出现这个键**：旧帧 / 非采集帧逐字节不变，
+        // 数据面用 `opt(...)` 读也就有明确语义（读不到 = 不是采集产物）。
         let pulled = record().with_origin("ServiceLifecycle", "mac-launchd-service");
         assert_eq!(
             serde_json::to_string(&DataFrame::from(&pulled)).expect("serialize"),
@@ -442,11 +496,66 @@ mod tests {
 
     #[test]
     fn a_record_without_origin_still_round_trips() {
-        // 旧 spool 文件里的记录没有这两个字段：读出来是空串，不能报错。
+        // 旧 spool 文件里的记录没有这两个字段：读出来是空串，不能报错（兼容读取，不是合法新产物）。
         let json = r#"{"schema_version":"v1","agent_id":"a","observed_at":"t","input_id":"i","source_path":"p","body":"b","file_offset":0,"file_offset_end":1,"seq":0}"#;
         let decoded: TelemetryRecord = serde_json::from_str(json).expect("deserialize");
         assert_eq!(decoded.family, "");
         assert_eq!(decoded.unit, "");
+        assert!(!decoded.has_origin());
+        assert!(decoded.validate_origin().is_err());
+    }
+
+    #[test]
+    fn collection_origin_is_required_and_validated() {
+        let missing = record();
+        assert!(!missing.has_origin());
+        let err = missing
+            .validate_origin()
+            .expect_err("空 family/unit 必须被拒");
+        assert!(err.contains("family"), "{err}");
+
+        assert!(
+            record()
+                .with_origin("LoginSession", "")
+                .validate_origin()
+                .is_err()
+        );
+        assert!(
+            record()
+                .with_origin("   ", "linux-auth")
+                .validate_origin()
+                .is_err()
+        );
+
+        let tagged = record().with_origin("LoginSession", "linux-auth");
+        assert!(tagged.has_origin());
+        assert_eq!(tagged.validate_origin(), Ok(()));
+
+        let frame = DataFrame::from(&record());
+        assert!(!frame.has_origin());
+        assert!(frame.validate_origin().is_err());
+        let tagged_frame = DataFrame::from(&tagged);
+        assert!(tagged_frame.has_origin());
+        assert_eq!(tagged_frame.validate_origin(), Ok(()));
+    }
+
+    #[test]
+    fn effective_sensitivity_falls_back_to_conservative_default() {
+        use crate::work::UnitSensitivity;
+
+        let legacy = record();
+        assert_eq!(legacy.sensitivity, None);
+        let fallback = legacy.effective_sensitivity();
+        assert_eq!(fallback.impact_scope, "organization");
+        assert_eq!(fallback.exploitability, "high_cost");
+        assert_eq!(fallback.policy_tier, "restricted");
+        assert!(fallback.redaction_groups.is_empty());
+        assert_eq!(DataFrame::from(&legacy).effective_sensitivity(), fallback);
+
+        let carried = UnitSensitivity::from_dims("shared", "unusable", vec!["none".to_string()]);
+        let with = record().with_sensitivity(Some(carried.clone()));
+        assert_eq!(with.effective_sensitivity(), carried);
+        assert_eq!(DataFrame::from(&with).effective_sensitivity(), carried);
     }
 
     #[test]

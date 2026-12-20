@@ -738,6 +738,36 @@ impl UnitSensitivity {
         }
         Ok(())
     }
+
+    /// 按两维构造有效敏感度（归一到闭集并派生 `policy_tier`；`redaction_groups` 由调用方给出）。
+    pub fn from_dims(
+        impact_scope: &str,
+        exploitability: &str,
+        redaction_groups: Vec<String>,
+    ) -> Self {
+        let impact_scope = crate::sensitivity::normalize_impact_scope(impact_scope).to_string();
+        let exploitability =
+            crate::sensitivity::normalize_exploitability(exploitability).to_string();
+        let policy_tier =
+            crate::sensitivity::derive_policy_tier(&impact_scope, &exploitability).to_string();
+        Self {
+            impact_scope,
+            exploitability,
+            policy_tier,
+            redaction_groups,
+        }
+    }
+
+    /// 缺失元数据（旧 v1/v2 产物、旧帧）的保守默认：`(organization, high_cost)` → `restricted`。
+    ///
+    /// `redaction_groups` 留空：脱敏组由消费方按 `policy_tier` 查知识库策略表，不在这里复制。
+    pub fn conservative() -> Self {
+        Self::from_dims(
+            crate::sensitivity::CONSERVATIVE_IMPACT_SCOPE,
+            crate::sensitivity::CONSERVATIVE_EXPLOITABILITY,
+            Vec::new(),
+        )
+    }
 }
 
 /// `WorkSpec` 解析/转换/编码错误：区分 JSON 语法错误与 schema 语义错误。
@@ -4690,6 +4720,30 @@ mod tests {
         assert!(WorkSpec::parse_any(r#"{"units":[],"extra":1}"#).is_err());
         // v2 必须显式给 schema_version=v2。
         assert!(WorkSpecV2::parse(r#"{"units":[]}"#).is_err());
+    }
+
+    #[test]
+    fn unit_sensitivity_from_dims_and_conservative_match_the_3x3_grid() {
+        let conservative = UnitSensitivity::conservative();
+        assert_eq!(conservative.impact_scope, "organization");
+        assert_eq!(conservative.exploitability, "high_cost");
+        assert_eq!(conservative.policy_tier, "restricted");
+        assert!(conservative.redaction_groups.is_empty());
+        assert!(conservative.validate().is_ok());
+
+        let derived = UnitSensitivity::from_dims("shared", "unusable", vec!["none".to_string()]);
+        assert_eq!(derived.impact_scope, "shared");
+        assert_eq!(derived.exploitability, "unusable");
+        assert_eq!(derived.policy_tier, "open");
+        assert_eq!(derived.redaction_groups, vec!["none".to_string()]);
+        assert!(derived.validate().is_ok());
+
+        // 未知/缺失两维归到保守默认，不静默放宽。
+        let fallback = UnitSensitivity::from_dims("bogus", "", Vec::new());
+        assert_eq!(fallback.impact_scope, "organization");
+        assert_eq!(fallback.exploitability, "high_cost");
+        assert_eq!(fallback.policy_tier, "restricted");
+        assert!(fallback.validate().is_ok());
     }
 
     #[test]
