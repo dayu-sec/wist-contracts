@@ -349,7 +349,7 @@ mod tests {
         bad.content_kinds.push("logs".to_string());
         assert!(bad.validate().is_err());
         let mut bad = valid.clone();
-        bad.work_spec_schema_versions.push("v3".to_string());
+        bad.work_spec_schema_versions.push("v4".to_string());
         assert!(bad.validate().is_err());
     }
 

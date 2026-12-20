@@ -131,6 +131,10 @@ pub mod policy_tier {
     }
 }
 
+/// 可引用的脱敏规则组名闭集（通用脱敏由数据面执行；采集侧只硬编码密钥禁采，D9/D11）。
+pub const REDACTION_GROUPS: [&str; 4] =
+    ["none", "secrets_basic", "secrets_strict", "identity_hash"];
+
 /// 缺字段的旧面/旧数据按保守默认 `(organization, high_cost)`（D9）。
 pub const CONSERVATIVE_IMPACT_SCOPE: &str = impact_scope::ORGANIZATION;
 pub const CONSERVATIVE_EXPLOITABILITY: &str = exploitability::HIGH_COST;

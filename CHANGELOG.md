@@ -3,6 +3,30 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.23.0] - 2026-12-20
+
+**采集敏感度 v3 契约与采集结果/授权模型收尾（D5/D6/D9/D10）。**
+
+### 新增
+
+- `WorkSpec` v3：每单元可携带 `UnitSensitivity`（`impact_scope` / `exploitability` / `policy_tier` / `redaction_groups`）；
+  `encode_for_schema("v3")` 与 `parse_any` 支持 v3，旧 v1/v2 报文继续可解析（D9/P6）。
+- `TelemetryRecord` / `DataFrame` 增加加性 `sensitivity` 元数据字段（旧帧兼容）。
+- `LogsCapabilities` 协商支持 `work_spec_schema_versions` 的 `v3`。
+
+### 变更
+
+- `AgentLocalCollection` 删除旧 `status` / `detail` 字段与 `collection_status` 常量；旧报文反序列化时
+  按 `status` 映射到 `(prerequisites, result)`（`ok→ready/success`、`degraded→ready/partial`、
+  `failed→ready/failure`、`paused→ready/cancelled`、`unknown→ready/pending`）。
+- `StandingWork` 与下发给 agentd 的 `StandingWorkWire` 删除 `proposal_id` 字段（D6）。
+- v1 `WorkSpec` wire 格式标记弃用并记录下线窗口（计划 contracts 0.24 / gateway 0.90 / agentd 0.73 删除）。
+
+### 兼容性
+
+- **破坏性**（0.x 次版本）：`AgentLocalCollection` 与 `StandingWork` 的构造/字段访问需按新模型调整；
+  旧线报文仍兼容读取。
+
 ## [0.22.0] - 2026-12-19
 
 ### 新增

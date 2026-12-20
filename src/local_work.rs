@@ -29,15 +29,17 @@ pub struct AgentLocalTask {
 /// 准备采哪些文件」，回答不了「**到底采成没采成**」—— 文件不存在、没权限、导出器没装、
 /// 指标目标全部失败，都不会改变前三个字段。
 ///
+/// 旧 agentd 的 `status` / `detail` 兼容字段已从类型上删除；反序列化仍接受旧报文
+/// 并映射到本模型（见 `Deserialize` 实现）。
+///
 /// **模型是多字段、正变的**（不要把它们折回单一状态）：
 ///   · [`prerequisites`](Self::prerequisites)：前置条件是否具备（工具 / 依赖 / 来源 / 目标）；
 ///   · [`result`](Self::result)：执行结果（成功 / 部分 / 失败 / 取消 / 待定）；
 ///   · [`reasons`](Self::reasons)：为什么不是成功（结构化，不参与判定）。
 ///
 /// 判定规则见 wist-agentd `docs/design/collection-status.md`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Protocol")]
-#[serde(deny_unknown_fields)]
 pub struct AgentLocalCollection {
     /// 前置条件：见 [`collection_prerequisites`]。
     #[serde(default)]
@@ -50,20 +52,75 @@ pub struct AgentLocalCollection {
     pub reasons: Vec<CollectionReason>,
     /// 本机时钟：得出这个结论的那一轮采集。
     pub observed_at: String,
-
-    /// **兼容字段（滚动升级期）**：旧 agentd 只报 `status` / `detail`。
-    /// 新消费方以 `result` 为准；旧消费方继续使用本字段。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub status: String,
-    /// 兼容字段：旧版人看说明。新模型用 [`reasons`](Self::reasons)。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
     /// 指标类采集的**逐目标结果**；日志类为空。
     ///
     /// 与 `result` / `reasons` 的分工：那两项是按**采集面**聚合的，回答不了
     /// 「这台实例到底采没采上」。网关按 `target_ref` 把结果 join 回关键服务实例。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<AgentLocalCollectionTarget>,
+}
+
+impl<'de> Deserialize<'de> for AgentLocalCollection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 旧 agentd 仍会带 `status` / `detail`：接收它们并把旧状态映射到新模型，
+        // 但新类型不再携带/写出这两个兼容字段。
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            prerequisites: String,
+            #[serde(default)]
+            result: String,
+            #[serde(default)]
+            reasons: Vec<CollectionReason>,
+            observed_at: String,
+            #[serde(default)]
+            targets: Vec<AgentLocalCollectionTarget>,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            #[allow(dead_code)]
+            detail: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let mut prerequisites = wire.prerequisites;
+        let mut result = wire.result;
+        if result.trim().is_empty()
+            && !wire.status.trim().is_empty()
+            && let Some((legacy_prereq, legacy_result)) = legacy_status_to_result(&wire.status)
+        {
+            if prerequisites.trim().is_empty() {
+                prerequisites = legacy_prereq.to_string();
+            }
+            result = legacy_result.to_string();
+        }
+        Ok(Self {
+            prerequisites,
+            result,
+            reasons: wire.reasons,
+            observed_at: wire.observed_at,
+            targets: wire.targets,
+        })
+    }
+}
+
+/// 旧 agentd `status` → 新模型 `(prerequisites, result)`（只在读取旧上报时使用）。
+fn legacy_status_to_result(status: &str) -> Option<(&'static str, &'static str)> {
+    Some(match status.trim() {
+        "ok" => (collection_prerequisites::READY, collection_result::SUCCESS),
+        "degraded" => (collection_prerequisites::READY, collection_result::PARTIAL),
+        "failed" => (collection_prerequisites::READY, collection_result::FAILURE),
+        "paused" => (
+            collection_prerequisites::READY,
+            collection_result::CANCELLED,
+        ),
+        "" => return None,
+        // `unknown` / 未来未知取值按“未观测”处理，不拒收旧上报。
+        _ => (collection_prerequisites::READY, collection_result::PENDING),
+    })
 }
 
 /// 单个采集目标的采集结果（指标类采集才有）。
@@ -129,15 +186,8 @@ impl AgentLocalCollectionTarget {
 }
 
 impl AgentLocalCollection {
-    /// 校验运行时结果模型：空值仅用于旧 agentd 兼容；非空必须在闭集内。
+    /// 校验运行时结果模型：空值仅在未知/过渡期允许；非空必须在闭集内。
     pub fn validate(&self) -> Result<(), String> {
-        if !self.status.trim().is_empty() && !collection_status::is_valid(&self.status) {
-            return Err(format!(
-                "AgentLocalCollection.status {:?} 不在闭集 {:?}",
-                self.status,
-                collection_status::ALL
-            ));
-        }
         if !self.prerequisites.trim().is_empty()
             && !collection_prerequisites::is_valid(&self.prerequisites)
         {
@@ -316,23 +366,6 @@ pub mod collection_reason_kind {
     }
 }
 
-/// **兼容字段（滚动升级期）**：旧 [`AgentLocalCollection::status`] 的取值（闭集）。
-///
-/// 新代码不得再产生新的取值；新模型见 [`collection_result`] 与 [`collection_prerequisites`]。
-pub mod collection_status {
-    pub const OK: &str = "ok";
-    pub const DEGRADED: &str = "degraded";
-    pub const FAILED: &str = "failed";
-    pub const UNKNOWN: &str = "unknown";
-    pub const PAUSED: &str = "paused";
-
-    pub const ALL: &[&str] = &[OK, DEGRADED, FAILED, UNKNOWN, PAUSED];
-
-    pub fn is_valid(value: &str) -> bool {
-        ALL.contains(&value.trim())
-    }
-}
-
 /// 一份**常驻工作**在本机的样子。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Reporting", module = "Reporting.Protocol")]
@@ -442,8 +475,6 @@ mod tests {
                     result: collection_result::SUCCESS.to_string(),
                     reasons: Vec::new(),
                     observed_at: "2026-09-27T00:00:00Z".to_string(),
-                    status: collection_status::OK.to_string(),
-                    detail: String::new(),
                     targets: Vec::new(),
                 }),
             }],
@@ -499,8 +530,6 @@ mod tests {
                 detail: "source path does not exist".to_string(),
             }],
             observed_at: "2026-09-27T00:00:00Z".to_string(),
-            status: collection_status::DEGRADED.to_string(),
-            detail: "1/2 个采集任务失败：/var/log/app.log 不存在".to_string(),
             targets: vec![AgentLocalCollectionTarget {
                 target_ref: "postgres:127.0.0.1:55432".to_string(),
                 resource_ref: "postgres:127.0.0.1:55432".to_string(),
@@ -517,21 +546,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_collection_reports_still_decode() {
-        // 旧 agentd 只报 `status` / `detail`：新字段全部缺省，不能因此拒收整份上报。
-        let json = r#"{"status":"degraded","observed_at":"2026-09-27T00:00:00Z"}"#;
+    fn legacy_collection_reports_still_decode_into_the_new_model() {
+        // 旧 agentd 只报 `status` / `detail`：新类型不携带兼容字段，但必须能把旧上报
+        // 映射到新模型，不能因此拒收整份上报。
+        let json =
+            r#"{"status":"degraded","detail":"1/2 failed","observed_at":"2026-09-27T00:00:00Z"}"#;
         let collection: AgentLocalCollection = serde_json::from_str(json).expect("decode");
-        assert_eq!(collection.detail, "");
-        assert_eq!(collection.status, "degraded");
-        assert_eq!(collection.prerequisites, "");
-        assert_eq!(collection.result, "");
+        assert_eq!(collection.prerequisites, collection_prerequisites::READY);
+        assert_eq!(collection.result, collection_result::PARTIAL);
         assert!(collection.reasons.is_empty());
         assert!(collection.targets.is_empty());
+        let encoded = serde_json::to_string(&collection).expect("encode");
+        assert!(!encoded.contains("\"status\""), "{encoded}");
+        assert!(!encoded.contains("\"detail\""), "{encoded}");
 
-        // status 是**开放字符串**：未来新增取值不能让旧网关整份报文解码失败。
+        // 旧 status 是开放字符串：未知取值不拒收整份报文（映射为 pending）。
         let json = r#"{"status":"future_state","observed_at":"t"}"#;
         let collection: AgentLocalCollection = serde_json::from_str(json).expect("open status");
-        assert_eq!(collection.status, "future_state");
+        assert_eq!(collection.prerequisites, collection_prerequisites::READY);
+        assert_eq!(collection.result, collection_result::PENDING);
     }
 
     #[test]
@@ -552,8 +585,6 @@ mod tests {
             collection.reasons[0].kind,
             collection_reason_kind::MISSING_TOOL
         );
-        assert!(collection.status.is_empty());
-        assert!(collection.detail.is_empty());
     }
 
     #[test]
@@ -619,19 +650,8 @@ mod tests {
         let json = r#"{"work_id":"w","family":"LoginSession","status":"active",
                        "plan_version":1,"acknowledged_version":1,
                        "effective_from":"2026-09-27T00:00:00Z",
-                       "collection":{"status":"ok","observed_at":"t","extra":1}}"#;
+                       "collection":{"prerequisites":"ready","result":"success","observed_at":"t","extra":1}}"#;
         assert!(serde_json::from_str::<AgentLocalStandingWork>(json).is_err());
-    }
-
-    #[test]
-    fn collection_status_constants_cover_the_closed_set() {
-        let mut all = collection_status::ALL.to_vec();
-        all.sort_unstable();
-        all.dedup();
-        assert_eq!(all.len(), collection_status::ALL.len(), "状态常量不得重复");
-        for expected in ["ok", "degraded", "failed", "unknown", "paused"] {
-            assert!(all.contains(&expected), "缺少状态 {expected}");
-        }
     }
 
     #[test]
@@ -645,8 +665,6 @@ mod tests {
                 detail: String::new(),
             }],
             observed_at: "t".to_string(),
-            status: String::new(),
-            detail: String::new(),
             targets: vec![AgentLocalCollectionTarget {
                 target_ref: "pg:127.0.0.1:5432".to_string(),
                 resource_ref: String::new(),
@@ -656,16 +674,16 @@ mod tests {
         };
         assert!(valid.validate().is_ok());
 
-        // 旧 agentd 的 status/detail 口径：prerequisites/result 空串合法。
-        let legacy = AgentLocalCollection {
+        // 旧 agentd 的 status/detail 已不在类型上；空 prerequisites/result 仍允许解码。
+        let empty = AgentLocalCollection {
             prerequisites: String::new(),
             result: String::new(),
             observed_at: "t".to_string(),
             ..valid.clone()
         };
-        assert!(legacy.validate().is_ok());
-        // 但只有 reasons/targets 仍会校验。
-        let mut bad = legacy.clone();
+        assert!(empty.validate().is_ok());
+        // reasons/targets 仍会校验。
+        let mut bad = empty;
         bad.reasons[0].kind = "bogus".to_string();
         assert!(bad.validate().is_err());
         let mut bad = valid.clone();
@@ -676,9 +694,6 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = valid.clone();
         bad.prerequisites = "bogus".to_string();
-        assert!(bad.validate().is_err());
-        let mut bad = valid.clone();
-        bad.status = "bogus".to_string();
         assert!(bad.validate().is_err());
         let mut bad = valid;
         bad.targets[0].target_ref.clear();

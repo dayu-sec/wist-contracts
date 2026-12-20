@@ -372,14 +372,8 @@ pub struct StandingWork {
     pub family: String,
     /// 工作参数：由采集目录的条目组合而成（**不是自由文本**），随 `plan_version` 整体替换。
     pub spec: String,
-    /// 本工作按哪一版目录展开：目录换版**不追改**已授权工作（要跟新版得走新提案 + 审定）。
+    /// 本工作按哪一版目录展开：目录换版**不追改**已授权工作（要跟新版得走重新授权）。
     pub catalog_version: i64,
-    /// 生效依据：指向已批准的提案。
-    ///
-    /// **已弃用（D6，2026-12-19）**：`WorkProposal` 本期不接线，字段保留一版恒空后删除；
-    /// 采集范围变更留审由 `grant_origin` + `SelectionBasis` 承担。
-    #[serde(default)]
-    pub proposal_id: Option<String>,
     /// 期望版本：网关每次改动 +1；agentd 回报实际版本，与它比对即得漂移。
     pub plan_version: i64,
     pub effective_from: String,
@@ -432,7 +426,6 @@ pub struct StandingWorkWire<'a> {
     pub family: &'a str,
     pub spec: &'a str,
     pub catalog_version: i64,
-    pub proposal_id: Option<&'a str>,
     pub plan_version: i64,
     pub effective_from: &'a str,
     pub status: &'a str,
@@ -448,7 +441,6 @@ impl<'a> From<&'a StandingWork> for StandingWorkWire<'a> {
             family: &work.family,
             spec: &work.spec,
             catalog_version: work.catalog_version,
-            proposal_id: work.proposal_id.as_deref(),
             plan_version: work.plan_version,
             effective_from: &work.effective_from,
             status: &work.status,
@@ -580,6 +572,10 @@ pub struct WorkSpecUnit {
     pub requires_privilege: String,
     #[serde(default)]
     pub sources: Vec<WorkSpecSource>,
+    /// 网关物化的有效敏感度元数据（D9/P6）：v1/v2 不带；v3 携带。
+    /// 旧消费者忽略它（`skip_serializing_if` 保证编码 v1 时不出现）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<UnitSensitivity>,
 }
 
 /// 采集来源：`kind` 取值见 [`CollectionSourceKind`]
@@ -664,14 +660,85 @@ pub struct WorkSpecSource {
 //
 // 版本通过 agentd 能力上报协商（D5）：只认识 v1 的旧 agentd 永远收不到 v2。
 // 知识库装载 / 网关授权与物化 / agentd apply 共用 `WorkSpecV2::from_v1` 与类型本身的校验。
+//
+// 下线窗口（2026-12-20 定）：v1 wire 格式仅为未升级 agentd 保留；待 fleet 全部
+// agentd >= 0.71.0（支持 v2/v3）且库内存量 v1 spec 重编码后，计划在 contracts 0.24 /
+// api 0.24 / gateway 0.90 / agentd 0.73 删除 v1 编码/解析（见 migration-plan P6）。
 
 /// `WorkSpec` 的旧 schema（平铺来源字段，无 `schema_version` 字段）。
+///
+/// **已弃用（D5，2026-12-20）**：仅为未升级的旧 agentd 保留编码，以及读取库内历史 v1 spec；
+/// 计划在 contracts 0.24 / gateway 0.90 / agentd 0.73 删除。
 pub const WORK_SPEC_SCHEMA_VERSION_V1: &str = "v1";
 /// 强类型 `WorkSpec` schema（带 `schema_version` 与 kind-tagged 的来源）。
 pub const WORK_SPEC_SCHEMA_VERSION_V2: &str = "v2";
+/// 带每单元有效敏感度元数据的 `WorkSpec` schema（P6/D9）。
+pub const WORK_SPEC_SCHEMA_VERSION_V3: &str = "v3";
 /// 可协商的 `WorkSpec` schema 版本闭集（按兼容顺序排列）。
-pub const WORK_SPEC_SCHEMA_VERSIONS: &[&str] =
-    &[WORK_SPEC_SCHEMA_VERSION_V1, WORK_SPEC_SCHEMA_VERSION_V2];
+pub const WORK_SPEC_SCHEMA_VERSIONS: &[&str] = &[
+    WORK_SPEC_SCHEMA_VERSION_V1,
+    WORK_SPEC_SCHEMA_VERSION_V2,
+    WORK_SPEC_SCHEMA_VERSION_V3,
+];
+
+/// 一个采集单元的有效敏感度元数据（D9/P6）。
+///
+/// 由 gateway 在物化 `WorkSpec` 时按面/单元默认 + 租户覆盖计算；agentd 只透传/携带，
+/// 具体脱敏与保留在数据面执行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitSensitivity {
+    pub impact_scope: String,
+    pub exploitability: String,
+    pub policy_tier: String,
+    #[serde(default)]
+    pub redaction_groups: Vec<String>,
+}
+
+impl UnitSensitivity {
+    pub fn validate(&self) -> Result<(), String> {
+        if !crate::sensitivity::impact_scope::is_valid(&self.impact_scope) {
+            return Err(format!(
+                "UnitSensitivity.impact_scope {:?} 不在闭集 {:?}",
+                self.impact_scope,
+                crate::sensitivity::impact_scope::ALL
+            ));
+        }
+        if !crate::sensitivity::exploitability::is_valid(&self.exploitability) {
+            return Err(format!(
+                "UnitSensitivity.exploitability {:?} 不在闭集 {:?}",
+                self.exploitability,
+                crate::sensitivity::exploitability::ALL
+            ));
+        }
+        if !crate::sensitivity::policy_tier::is_valid(&self.policy_tier) {
+            return Err(format!(
+                "UnitSensitivity.policy_tier {:?} 不在闭集 {:?}",
+                self.policy_tier,
+                crate::sensitivity::policy_tier::ALL
+            ));
+        }
+        let derived =
+            crate::sensitivity::derive_policy_tier(&self.impact_scope, &self.exploitability);
+        if crate::sensitivity::policy_tier::rank(&self.policy_tier)
+            < crate::sensitivity::policy_tier::rank(derived)
+        {
+            return Err(format!(
+                "UnitSensitivity.policy_tier {:?} 不能比两维派生档 {:?} 更宽",
+                self.policy_tier, derived
+            ));
+        }
+        for group in &self.redaction_groups {
+            if !crate::sensitivity::REDACTION_GROUPS.contains(&group.as_str()) {
+                return Err(format!(
+                    "UnitSensitivity.redaction_groups 含未知规则组 {group:?}（允许：{:?}）",
+                    crate::sensitivity::REDACTION_GROUPS
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// `WorkSpec` 解析/转换/编码错误：区分 JSON 语法错误与 schema 语义错误。
 ///
@@ -1057,6 +1124,104 @@ impl WorkSpecV2 {
                     rule_ref: unit.rule_ref.clone(),
                     requires_privilege: unit.requires_privilege.clone(),
                     sources: unit.sources.iter().map(source_v2_to_v1).collect(),
+                    sensitivity: None,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 一份常驻工作的 v3 工作参数（v2 强类型来源 + 每单元有效敏感度元数据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSpecV3 {
+    /// 必须为 [`WORK_SPEC_SCHEMA_VERSION_V3`]。
+    pub schema_version: String,
+    #[serde(default)]
+    pub units: Vec<WorkSpecUnitV3>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSpecUnitV3 {
+    pub unit_id: String,
+    pub capability: String,
+    #[serde(default)]
+    pub rule_ref: String,
+    #[serde(default)]
+    pub requires_privilege: String,
+    #[serde(default)]
+    pub sources: Vec<WorkSpecSourceV2>,
+    pub sensitivity: UnitSensitivity,
+}
+
+impl WorkSpecV3 {
+    /// 解析 v3 `WorkSpec`（校验 `schema_version == "v3"` 与策略元数据闭集）。
+    pub fn parse(spec: &str) -> Result<Self, WorkSpecError> {
+        let parsed: Self = serde_json::from_str(spec)?;
+        if parsed.schema_version != WORK_SPEC_SCHEMA_VERSION_V3 {
+            return Err(WorkSpecError::schema(format!(
+                "WorkSpec schema_version {:?} 不是 {:?}",
+                parsed.schema_version, WORK_SPEC_SCHEMA_VERSION_V3
+            )));
+        }
+        for unit in &parsed.units {
+            unit.sensitivity.validate().map_err(WorkSpecError::schema)?;
+        }
+        Ok(parsed)
+    }
+
+    pub fn encode(&self) -> Result<String, WorkSpecError> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// 从内存 v1 形状升级为 v3（要求每个单元已带 sensitivity）。
+    pub fn from_v1(v1: &WorkSpec) -> Result<Self, WorkSpecError> {
+        let units = v1
+            .units
+            .iter()
+            .map(|unit| {
+                let sensitivity = unit.sensitivity.clone().ok_or_else(|| {
+                    WorkSpecError::schema(format!(
+                        "unit {:?} 缺少 sensitivity，不能编码为 WorkSpec v3",
+                        unit.unit_id
+                    ))
+                })?;
+                sensitivity.validate().map_err(WorkSpecError::schema)?;
+                let sources = unit
+                    .sources
+                    .iter()
+                    .map(source_v1_to_v2)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(WorkSpecError::schema)?;
+                Ok(WorkSpecUnitV3 {
+                    unit_id: unit.unit_id.clone(),
+                    capability: unit.capability.clone(),
+                    rule_ref: unit.rule_ref.clone(),
+                    requires_privilege: unit.requires_privilege.clone(),
+                    sources,
+                    sensitivity,
+                })
+            })
+            .collect::<Result<Vec<_>, WorkSpecError>>()?;
+        Ok(Self {
+            schema_version: WORK_SPEC_SCHEMA_VERSION_V3.to_string(),
+            units,
+        })
+    }
+
+    pub fn to_v1(&self) -> WorkSpec {
+        WorkSpec {
+            units: self
+                .units
+                .iter()
+                .map(|unit| WorkSpecUnit {
+                    unit_id: unit.unit_id.clone(),
+                    capability: unit.capability.clone(),
+                    rule_ref: unit.rule_ref.clone(),
+                    requires_privilege: unit.requires_privilege.clone(),
+                    sources: unit.sources.iter().map(source_v2_to_v1).collect(),
+                    sensitivity: Some(unit.sensitivity.clone()),
                 })
                 .collect(),
         }
@@ -2146,24 +2311,34 @@ impl WorkSpec {
         serde_json::to_string(self)
     }
 
-    /// 解析任意版本的 `WorkSpec`（v1 平铺或 v2 强类型），统一转成内存里的 v1 形状。
+    /// 解析任意版本的 `WorkSpec`（v1 平铺、v2 强类型或 v3 带策略元数据），统一转成内存里的 v1 形状。
     ///
     /// 用途：消费方（agentd apply、网关 scope 对比）只需一份旧执行路径，
     /// 版本协商已保证它收到的版本在能力范围内。
     pub fn parse_any(spec: &str) -> Result<Self, WorkSpecError> {
         let value: serde_json::Value = serde_json::from_str(spec)?;
-        if value.get("schema_version").is_some() {
-            Ok(WorkSpecV2::parse(spec)?.to_v1())
-        } else {
-            Ok(serde_json::from_str(spec)?)
+        match value.get("schema_version").and_then(|v| v.as_str()) {
+            Some(WORK_SPEC_SCHEMA_VERSION_V3) => Ok(WorkSpecV3::parse(spec)?.to_v1()),
+            Some(WORK_SPEC_SCHEMA_VERSION_V2) => Ok(WorkSpecV2::parse(spec)?.to_v1()),
+            Some(other) => Err(WorkSpecError::schema(format!(
+                "未知 WorkSpec schema 版本 {other:?}（允许：{WORK_SPEC_SCHEMA_VERSIONS:?}）"
+            ))),
+            None => Ok(serde_json::from_str(spec)?),
         }
     }
 
-    /// 按协商出的 schema 版本编码（`v2` 转强类型；`v1` 平铺；未知版本拒绝）。
+    /// 按协商出的 schema 版本编码（`v3` 带策略元数据；`v2` 强类型；`v1` 平铺；未知版本拒绝）。
     pub fn encode_for_schema(&self, schema_version: &str) -> Result<String, WorkSpecError> {
         match schema_version {
+            WORK_SPEC_SCHEMA_VERSION_V3 => WorkSpecV3::from_v1(self)?.encode(),
             WORK_SPEC_SCHEMA_VERSION_V2 => self.to_v2()?.encode(),
-            WORK_SPEC_SCHEMA_VERSION_V1 => Ok(self.encode()?),
+            WORK_SPEC_SCHEMA_VERSION_V1 => {
+                let mut stripped = self.clone();
+                for unit in &mut stripped.units {
+                    unit.sensitivity = None;
+                }
+                Ok(stripped.encode()?)
+            }
             other => Err(WorkSpecError::schema(format!(
                 "未知 WorkSpec schema 版本 {other:?}（允许：{WORK_SPEC_SCHEMA_VERSIONS:?}）"
             ))),
@@ -3238,6 +3413,7 @@ mod tests {
                         filters: ContainerFilters::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 },
                 WorkSpecUnit {
                     unit_id: "mac-privacy-tcc".to_string(),
@@ -3266,6 +3442,7 @@ mod tests {
                             drop_if_contains: Vec::new(),
                         },
                     ],
+                    sensitivity: None,
                 },
             ],
         }
@@ -3306,6 +3483,7 @@ mod tests {
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
+            sensitivity: None,
         };
         assert_eq!(unit.file_sources().len(), 1, "它是一条文件来源");
         assert!(unit.unsupported_sources().is_empty());
@@ -3563,6 +3741,7 @@ mod tests {
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
+            sensitivity: None,
         };
         let mixed = WorkSpec {
             units: vec![unit("garbage"), unit("30s")],
@@ -3584,6 +3763,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: String::new(),
             sources: vec![source],
+            sensitivity: None,
         }
     }
 
@@ -4256,6 +4436,7 @@ mod tests {
                 filters: ContainerFilters::default(),
                 drop_if_contains: Vec::new(),
             }],
+            sensitivity: None,
         };
 
         let source = &unit.sources[0];
@@ -4277,7 +4458,6 @@ mod tests {
             family: "HostMetrics".to_string(),
             spec: "{}".to_string(),
             catalog_version: 1,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-01-01T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -4313,7 +4493,7 @@ mod tests {
         assert!(entry.get("grant_origin").is_none(), "{entry}");
         assert!(entry.get("spec_origin").is_none(), "{entry}");
         assert_eq!(entry["work_id"], "w");
-        assert_eq!(entry["proposal_id"], serde_json::Value::Null);
+        assert!(entry.get("proposal_id").is_none(), "{entry}");
         assert!(work.validate_origins().is_ok());
         let mut bad = work.clone();
         bad.grant_origin = "nope".to_string();
@@ -4494,15 +4674,59 @@ mod tests {
         let v1 = spec();
         assert_eq!(
             WORK_SPEC_SCHEMA_VERSIONS,
-            &[WORK_SPEC_SCHEMA_VERSION_V1, WORK_SPEC_SCHEMA_VERSION_V2]
+            &[
+                WORK_SPEC_SCHEMA_VERSION_V1,
+                WORK_SPEC_SCHEMA_VERSION_V2,
+                WORK_SPEC_SCHEMA_VERSION_V3
+            ]
         );
+        // 没有 sensitivity 的 spec 不能直接升级到 v3。
         assert!(v1.encode_for_schema("v3").is_err());
+        assert!(v1.encode_for_schema("v4").is_err());
         assert!(v1.encode_for_schema("V2").is_err());
-        assert!(WorkSpec::parse_any(r#"{"schema_version":"v3","units":[]}"#).is_err());
+        assert!(WorkSpec::parse_any(r#"{"schema_version":"v4","units":[]}"#).is_err());
+        assert!(WorkSpec::parse_any(r#"{"schema_version":"v3","units":[]}"#).is_ok());
         assert!(WorkSpec::parse_any(r#"{"schema_version":"v2","units":[],"extra":1}"#).is_err());
         assert!(WorkSpec::parse_any(r#"{"units":[],"extra":1}"#).is_err());
         // v2 必须显式给 schema_version=v2。
         assert!(WorkSpecV2::parse(r#"{"units":[]}"#).is_err());
+    }
+
+    #[test]
+    fn v3_carries_sensitivity_metadata_and_stays_v1_v2_compatible() {
+        let sensitivity = UnitSensitivity {
+            impact_scope: crate::sensitivity::impact_scope::SHARED.to_string(),
+            exploitability: crate::sensitivity::exploitability::HIGH_COST.to_string(),
+            policy_tier: crate::sensitivity::policy_tier::INTERNAL.to_string(),
+            redaction_groups: vec!["secrets_basic".to_string()],
+        };
+        let mut v1 = spec();
+        for unit in &mut v1.units {
+            unit.sensitivity = Some(sensitivity.clone());
+        }
+        let encoded_v3 = v1
+            .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V3)
+            .expect("v3 encode");
+        assert!(encoded_v3.contains("\"sensitivity\""));
+        assert!(encoded_v3.contains("\"policy_tier\":\"internal\""));
+        let decoded = WorkSpec::parse_any(&encoded_v3).expect("v3 parse");
+        assert_eq!(decoded, v1);
+        // v1 编码不得泄露新字段；v2 仍按强类型来源编码且不带 sensitivity。
+        let encoded_v1 = v1
+            .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V1)
+            .expect("v1 encode");
+        assert!(!encoded_v1.contains("sensitivity"));
+        let encoded_v2 = v1
+            .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V2)
+            .expect("v2 encode");
+        assert!(!encoded_v2.contains("sensitivity"));
+        // 更宽的 policy_tier 非法；更严允许（租户覆盖只能收紧）。
+        let mut too_loose = sensitivity.clone();
+        too_loose.policy_tier = crate::sensitivity::policy_tier::OPEN.to_string();
+        assert!(too_loose.validate().is_err());
+        let mut tightened = sensitivity.clone();
+        tightened.policy_tier = crate::sensitivity::policy_tier::STRICT.to_string();
+        assert!(tightened.validate().is_ok());
     }
 
     #[test]

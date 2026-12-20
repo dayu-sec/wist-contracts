@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::SCHEMA_VERSION_V1;
+use crate::work::UnitSensitivity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +49,10 @@ pub struct TelemetryRecord {
     /// **加性字段**：旧 spool / 旧帧没有它，解成 `None`；本机手工输入也没有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerRef>,
+    /// 网关在 `WorkSpec v3` 上算好的有效敏感度元数据（D9/P6）。
+    /// **加性字段**：旧 spool / 旧帧没有它，解成 `None`；旧 agentd 不写它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<UnitSensitivity>,
 }
 
 /// 记录来自哪个容器。只收**事实**（名字 / 镜像 / id），不收标签全集。
@@ -123,6 +128,7 @@ impl TelemetryRecord {
             file_offset_end,
             seq,
             container: None,
+            sensitivity: None,
         }
     }
 
@@ -152,6 +158,12 @@ impl TelemetryRecord {
     pub fn with_origin(mut self, family: impl Into<String>, unit: impl Into<String>) -> Self {
         self.family = family.into();
         self.unit = unit.into();
+        self
+    }
+
+    /// 带上网关物化的有效敏感度元数据（`WorkSpec v3`）。
+    pub fn with_sensitivity(mut self, sensitivity: Option<UnitSensitivity>) -> Self {
+        self.sensitivity = sensitivity;
         self
     }
 }
@@ -210,6 +222,9 @@ pub struct DataFrame {
     /// k8s 来源的这个值来自 [`PodLogRef::container`]：同一条记录**只有一份**容器身份。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerRef>,
+    /// 有效敏感度元数据（D9/P6）；旧帧 / 无策略元数据的来源不出现。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<UnitSensitivity>,
 }
 
 impl From<&TelemetryRecord> for DataFrame {
@@ -259,6 +274,7 @@ impl From<&TelemetryRecord> for DataFrame {
                 .container
                 .clone()
                 .or_else(|| record.pod_log.as_ref().map(|pod| pod.container.clone())),
+            sensitivity: record.sensitivity.clone(),
         }
     }
 }
@@ -278,6 +294,7 @@ impl DataFrame {
             unit: String::new(),
             node_name: String::new(),
             namespace: String::new(),
+            sensitivity: None,
             pod_name: String::new(),
             pod_uid: String::new(),
             service: String::new(),
@@ -292,6 +309,19 @@ impl DataFrame {
     /// 通道有；而且它必须在**发帧前**就确定（控制面 ack 用同一个值 join）。
     pub fn with_command_id(mut self, command_id: impl Into<String>) -> Self {
         self.command_id = command_id.into();
+        self
+    }
+
+    /// 带上来自身份与有效敏感度元数据（给非日志帧的采集产物用）。
+    pub fn with_origin(
+        mut self,
+        family: impl Into<String>,
+        unit: impl Into<String>,
+        sensitivity: Option<UnitSensitivity>,
+    ) -> Self {
+        self.family = family.into();
+        self.unit = unit.into();
+        self.sensitivity = sensitivity;
         self
     }
 }
@@ -579,5 +609,31 @@ mod tests {
         assert_eq!(frame.command_id, "");
         let json = serde_json::to_string(&frame).expect("serialize");
         assert!(!json.contains("command_id"), "{json}");
+    }
+
+    #[test]
+    fn sensitivity_metadata_is_additive_and_omitted_when_absent() {
+        let sensitivity = crate::work::UnitSensitivity {
+            impact_scope: "organization".to_string(),
+            exploitability: "high_cost".to_string(),
+            policy_tier: "restricted".to_string(),
+            redaction_groups: vec!["secrets_strict".to_string()],
+        };
+        let without = DataFrame::from(&record());
+        let json = serde_json::to_string(&without).expect("serialize");
+        assert!(!json.contains("sensitivity"), "{json}");
+
+        let with = record().with_sensitivity(Some(sensitivity.clone()));
+        let frame = DataFrame::from(&with);
+        assert_eq!(frame.sensitivity.as_ref(), Some(&sensitivity));
+        let json = serde_json::to_string(&frame).expect("serialize");
+        assert!(json.contains("\"policy_tier\":\"restricted\""), "{json}");
+        let back: DataFrame = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.sensitivity, Some(sensitivity));
+
+        // 旧 spool / 旧帧没有该字段：解成 None。
+        let old = r#"{"schema_version":"v1","observed_at":"t","input_id":"i","source_path":"p","body":"b","file_offset":0,"file_offset_end":1}"#;
+        let decoded: TelemetryRecord = serde_json::from_str(old).expect("deserialize");
+        assert_eq!(decoded.sensitivity, None);
     }
 }
