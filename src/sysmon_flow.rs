@@ -75,7 +75,9 @@ pub struct SysmonFlowRecord {
 
 /// 端口字段：非负十进制整数且在 u16 内。
 fn port_is_valid(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && text.parse::<u16>().is_ok()
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text.parse::<u16>().is_ok()
 }
 
 impl SysmonFlowRecord {
@@ -255,8 +257,18 @@ mod tests {
         record.user = None;
         assert_eq!(record.validate(), Ok(()));
         let json = serde_json::to_string(&record).expect("serialize");
-        for key in ["local_hostname", "remote_hostname", "image", "process_guid", "process_id", "user"] {
-            assert!(!json.contains(&format!("\"{key}\"")), "{key} should be omitted: {json}");
+        for key in [
+            "local_hostname",
+            "remote_hostname",
+            "image",
+            "process_guid",
+            "process_id",
+            "user",
+        ] {
+            assert!(
+                !json.contains(&format!("\"{key}\"")),
+                "{key} should be omitted: {json}"
+            );
         }
     }
 }

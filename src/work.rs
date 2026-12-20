@@ -1673,10 +1673,9 @@ impl CollectionSourceKind {
             | Self::DorisCluster
             | Self::KeyProcessMetrics
             | Self::ContainerMetrics => content_kind::METRICS,
-            Self::HostFlow
-            | Self::InterfaceFlow
-            | Self::WatchFlow
-            | Self::SysmonFlow => content_kind::FLOW_RECORDS,
+            Self::HostFlow | Self::InterfaceFlow | Self::WatchFlow | Self::SysmonFlow => {
+                content_kind::FLOW_RECORDS
+            }
         }
     }
 
@@ -2934,7 +2933,10 @@ mod tests {
         assert_eq!(kind.execution_shape(), execution_shape::PERIODIC_EXPORT);
         assert_eq!(kind.target_mode(), target_mode::CURATED_EXPORTER);
         assert_eq!(
-            kind.param_schema().iter().map(|param| param.name).collect::<Vec<_>>(),
+            kind.param_schema()
+                .iter()
+                .map(|param| param.name)
+                .collect::<Vec<_>>(),
             vec!["target"]
         );
     }
