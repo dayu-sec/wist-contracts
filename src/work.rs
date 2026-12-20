@@ -2225,7 +2225,7 @@ pub fn custom_log_unit_id(source_id: &str) -> String {
 }
 /// 自定义采集目录所属的采集面（“数据是什么”）。
 ///
-/// 单开一面而不是塞进 `MiscSystem`：那是**系统**杂项；业务应用日志的量级、
+/// 单开一面而不是塞进系统日志类面；业务应用日志的量级、
 /// 保留期与下游消费者都不同，混进系统面会让两者的口径都无法成立。
 pub const CUSTOM_LOG_FAMILY: &str = "ApplicationLog";
 
@@ -2910,7 +2910,7 @@ mod tests {
         assert_eq!(parse_exporter_target(":panic"), None);
         assert_eq!(parse_exporter_target(" dm esg"), None);
         // 判定只看冒号前的 ID，`arg` 不参与。
-        assert!(is_known_exporter("dmesg:nvidia-xid"));
+        assert!(is_known_exporter("dmesg:panic"));
         assert!(!is_known_exporter("nope"));
     }
 
@@ -3416,14 +3416,14 @@ mod tests {
                     sensitivity: None,
                 },
                 WorkSpecUnit {
-                    unit_id: "mac-privacy-tcc".to_string(),
+                    unit_id: "mac-software-change".to_string(),
                     capability: "collect_logs".to_string(),
-                    rule_ref: "macos/tcc".to_string(),
-                    requires_privilege: "fda".to_string(),
+                    rule_ref: "macos/software".to_string(),
+                    requires_privilege: "none".to_string(),
                     sources: vec![
                         WorkSpecSource {
                             kind: "Exporter".to_string(),
-                            target: "sqlite-snapshot(TCC.db)".to_string(),
+                            target: "praudit(/var/audit)".to_string(),
                             multiline: "none".to_string(),
                             exclude_globs: Vec::new(),
                             suffixes: Vec::new(),
@@ -3433,7 +3433,7 @@ mod tests {
                         WorkSpecSource {
                             kind: "FileGlob".to_string(),
                             // 显式单路径：单文件采集走 `startup_position` / 检查点的单文件语义。
-                            target: "/var/log/tccd.log".to_string(),
+                            target: "/var/log/install.log".to_string(),
                             // 多行格式是这条日志的固有属性，跟着来源走。
                             multiline: "indented".to_string(),
                             exclude_globs: Vec::new(),
@@ -3460,7 +3460,7 @@ mod tests {
         // 可本地 tail 的来源挑得出来，接不了的来源也报得出来（而不是当没看见）。
         let files = decoded.units[1].file_sources();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].target, "/var/log/tccd.log");
+        assert_eq!(files[0].target, "/var/log/install.log");
         assert_eq!(files[0].multiline, "indented");
         assert_eq!(decoded.units[1].unsupported_sources().len(), 1);
         assert_eq!(decoded.units[1].unsupported_sources()[0].kind, "Exporter");
@@ -3780,7 +3780,7 @@ mod tests {
         assert_eq!(
             v2.units[1].sources[0],
             WorkSpecSourceV2::Exporter {
-                id: "sqlite-snapshot(TCC.db)".to_string(),
+                id: "praudit(/var/audit)".to_string(),
                 arg: None
             }
         );

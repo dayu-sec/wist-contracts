@@ -398,14 +398,14 @@ mod tests {
 
     #[test]
     fn data_frame_from_record_maps_fields() {
-        let record = record().with_origin("NetworkFirewall", "mac-network-wifi");
+        let record = record().with_origin("TrafficInspection", "linux-suricata-eve");
         let frame = DataFrame::from(&record);
         assert_eq!(frame.schema_version, record.schema_version);
         assert_eq!(frame.agent_id, record.agent_id);
         assert_eq!(frame.observed_at, record.observed_at);
         assert_eq!(frame.seq, record.seq);
-        assert_eq!(frame.family, "NetworkFirewall");
-        assert_eq!(frame.unit, "mac-network-wifi");
+        assert_eq!(frame.family, "TrafficInspection");
+        assert_eq!(frame.unit, "linux-suricata-eve");
     }
 
     #[test]
