@@ -17,6 +17,7 @@ pub mod extended_fact;
 pub mod fact_summary;
 pub mod flow_origin;
 pub mod host_flow;
+pub mod sysmon_flow;
 pub mod ingest;
 pub mod internal_flow;
 pub mod investigation;

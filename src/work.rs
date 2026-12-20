@@ -880,6 +880,11 @@ pub enum WorkSpecSourceV2 {
     WatchFlow {
         target: String,
     },
+    /// Sysmon 网络连接事件（Windows）：`target` 是事件日志通道名
+    /// （只认 `Microsoft-Windows-Sysmon/Operational`）。
+    SysmonFlow {
+        target: String,
+    },
 }
 
 impl WorkSpecSourceV2 {
@@ -899,6 +904,7 @@ impl WorkSpecSourceV2 {
             Self::HostFlow {} => CollectionSourceKind::HostFlow,
             Self::InterfaceFlow { .. } => CollectionSourceKind::InterfaceFlow,
             Self::WatchFlow { .. } => CollectionSourceKind::WatchFlow,
+            Self::SysmonFlow { .. } => CollectionSourceKind::SysmonFlow,
         }
     }
 
@@ -1040,6 +1046,14 @@ fn source_v1_to_v2(source: &WorkSpecSource) -> Result<WorkSpecSourceV2, String> 
                 target: source.target.clone(),
             })
         }
+        CollectionSourceKind::SysmonFlow => {
+            if !kind.accepts_target(&source.target) {
+                return reject_target("应为 Microsoft-Windows-Sysmon/Operational");
+            }
+            Ok(WorkSpecSourceV2::SysmonFlow {
+                target: source.target.clone(),
+            })
+        }
     }
 }
 
@@ -1093,7 +1107,8 @@ fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
         | WorkSpecSourceV2::HostFlow {} => default_v1_source(kind, AUTO_TARGET.to_string()),
         WorkSpecSourceV2::KeyProcessMetrics { target }
         | WorkSpecSourceV2::InterfaceFlow { target }
-        | WorkSpecSourceV2::WatchFlow { target } => default_v1_source(kind, target.clone()),
+        | WorkSpecSourceV2::WatchFlow { target }
+        | WorkSpecSourceV2::SysmonFlow { target } => default_v1_source(kind, target.clone()),
     }
 }
 
@@ -1442,7 +1457,8 @@ pub const fn source_param_schema(kind: CollectionSourceKind) -> &'static [Source
         | CollectionSourceKind::HostFlow => NO_PARAMS,
         CollectionSourceKind::KeyProcessMetrics
         | CollectionSourceKind::InterfaceFlow
-        | CollectionSourceKind::WatchFlow => TARGET_PARAMS,
+        | CollectionSourceKind::WatchFlow
+        | CollectionSourceKind::SysmonFlow => TARGET_PARAMS,
     }
 }
 
@@ -1555,6 +1571,13 @@ pub enum CollectionSourceKind {
     ///   不复用 `wist.host_flow/v1` / `wist.nic_flow/v1`（那两个是 `deny_unknown_fields` 的窗口记录）；
     /// - 未授权/未配置时行为与其他面一样：不采、不上送。
     WatchFlow,
+    /// Sysmon 网络连接事件（Windows）：读取 `Microsoft-Windows-Sysmon/Operational` 通道的
+    /// Event ID 3，映射为 `wist.sysmon_flow/v1` 连接事件记录（设计见
+    /// `wist-agentd/docs/design/windows-sysmon-flow-design.md`）。
+    ///
+    /// 与 `HostFlow` / `WatchFlow` 的关键差别：没有网卡/流量字节（Sysmon 给不了），
+    /// 一条记录 = 一次连接事件，不是窗口聚合；因此记录 schema 单独一套。
+    SysmonFlow,
 }
 
 impl CollectionSourceKind {
@@ -1572,6 +1595,7 @@ impl CollectionSourceKind {
             | Self::ContainerMetrics => execution_shape::PERIODIC_METRIC,
             Self::HostFlow | Self::InterfaceFlow => execution_shape::WINDOW_AGGREGATE,
             Self::WatchFlow => execution_shape::RULE_WATCH,
+            Self::SysmonFlow => execution_shape::PERIODIC_EXPORT,
         }
     }
 
@@ -1591,6 +1615,7 @@ impl CollectionSourceKind {
             Self::KeyProcessMetrics => target_mode::CURATED_SIGNATURE,
             Self::InterfaceFlow => target_mode::PLATFORM_ASSIGNED,
             Self::WatchFlow => target_mode::RULE_DSL,
+            Self::SysmonFlow => target_mode::CURATED_EXPORTER,
         }
     }
 
@@ -1599,7 +1624,7 @@ impl CollectionSourceKind {
         source_param_schema(self)
     }
 
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::FileGlob,
         Self::Exporter,
         Self::UnifiedLogPredicate,
@@ -1613,6 +1638,7 @@ impl CollectionSourceKind {
         Self::HostFlow,
         Self::InterfaceFlow,
         Self::WatchFlow,
+        Self::SysmonFlow,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1630,6 +1656,7 @@ impl CollectionSourceKind {
             Self::HostFlow => "HostFlow",
             Self::InterfaceFlow => "InterfaceFlow",
             Self::WatchFlow => "WatchFlow",
+            Self::SysmonFlow => "SysmonFlow",
         }
     }
 
@@ -1646,7 +1673,10 @@ impl CollectionSourceKind {
             | Self::DorisCluster
             | Self::KeyProcessMetrics
             | Self::ContainerMetrics => content_kind::METRICS,
-            Self::HostFlow | Self::InterfaceFlow | Self::WatchFlow => content_kind::FLOW_RECORDS,
+            Self::HostFlow
+            | Self::InterfaceFlow
+            | Self::WatchFlow
+            | Self::SysmonFlow => content_kind::FLOW_RECORDS,
         }
     }
 
@@ -1707,6 +1737,9 @@ impl CollectionSourceKind {
             Self::KeyProcessMetrics => parse_key_process_target(target).is_ok(),
             Self::InterfaceFlow => parse_interface_flow_target(target).is_ok(),
             Self::WatchFlow => crate::watch_flow_rule::parse_watch_flow_target(target).is_ok(),
+            Self::SysmonFlow => target
+                .trim()
+                .eq_ignore_ascii_case(crate::sysmon_flow::CHANNEL_SYSMON_OPERATIONAL),
             _ => true,
         }
     }
@@ -2421,6 +2454,8 @@ pub const EXECUTABLE_SOURCE_KINDS: &[&str] = &[
     "KeyProcessMetrics",
     "ContainerMetrics",
     "WatchFlow",
+    // Sysmon 网络连接（Windows）：target 必须是 Sysmon Operational 通道名。
+    "SysmonFlow",
 ];
 
 /// 目标里有没有通配元字符 —— 有就说明它不是**显式单路径**。
@@ -2680,6 +2715,8 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         "InterfaceFlow" => CollectionSourceKind::InterfaceFlow.accepts_target(target),
         // 内网关注：target 是一条可校验规则（`rule:<id>|cidr:<cidr>...`）。
         "WatchFlow" => CollectionSourceKind::WatchFlow.accepts_target(target),
+        // Sysmon 网络连接：target 必须是 Sysmon Operational 通道名。
+        "SysmonFlow" => CollectionSourceKind::SysmonFlow.accepts_target(target),
         _ => false,
     }
 }
@@ -2883,6 +2920,65 @@ mod tests {
     }
 
     #[test]
+    fn sysmon_flow_source_requires_the_sysmon_channel() {
+        assert!(is_executable_source(
+            "SysmonFlow",
+            "Microsoft-Windows-Sysmon/Operational"
+        ));
+        assert!(!is_executable_source("SysmonFlow", "Security"));
+        assert!(!is_executable_source("SysmonFlow", "auto"));
+        assert!(!is_executable_source("SysmonFlow", ""));
+        let kind = CollectionSourceKind::SysmonFlow;
+        assert_eq!(kind.as_str(), "SysmonFlow");
+        assert_eq!(kind.content_kind(), "FlowRecords");
+        assert_eq!(kind.execution_shape(), execution_shape::PERIODIC_EXPORT);
+        assert_eq!(kind.target_mode(), target_mode::CURATED_EXPORTER);
+        assert_eq!(
+            kind.param_schema().iter().map(|param| param.name).collect::<Vec<_>>(),
+            vec!["target"]
+        );
+    }
+
+    #[test]
+    fn sysmon_flow_round_trips_between_v1_and_v2() {
+        let v1 = WorkSpec {
+            units: vec![WorkSpecUnit {
+                unit_id: "windows-sysmon-flow".to_string(),
+                capability: "collect_flows".to_string(),
+                rule_ref: String::new(),
+                requires_privilege: "root".to_string(),
+                sources: vec![WorkSpecSource {
+                    kind: "SysmonFlow".to_string(),
+                    target: "Microsoft-Windows-Sysmon/Operational".to_string(),
+                    ..WorkSpecSource {
+                        kind: String::new(),
+                        target: String::new(),
+                        multiline: "none".to_string(),
+                        exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
+                        filters: ContainerFilters::default(),
+                        drop_if_contains: Vec::new(),
+                    }
+                }],
+                sensitivity: None,
+            }],
+        };
+        let v2 = v1.to_v2().expect("v1 with SysmonFlow upgrades to v2");
+        assert_eq!(
+            v2.units[0].sources,
+            vec![WorkSpecSourceV2::SysmonFlow {
+                target: "Microsoft-Windows-Sysmon/Operational".to_string(),
+            }]
+        );
+        let back = v2.to_v1();
+        assert_eq!(back.units[0].sources[0].kind, "SysmonFlow");
+        assert_eq!(
+            back.units[0].sources[0].target,
+            "Microsoft-Windows-Sysmon/Operational"
+        );
+    }
+
+    #[test]
     fn self_probed_metric_sources_are_executable() {
         // 自探域：`target` 只认空 / `auto`。这些 kind 以前一律被判「不可执行」，
         // 网关装载知识包时会把 `linux-kafka-metrics` 这类单元整条拒掉。
@@ -2921,6 +3017,7 @@ mod tests {
                 "KeyProcessMetrics" => "exe:kafka",
                 "InterfaceFlow" => "iface:wt0",
                 "WatchFlow" => "rule:r1|cidr:10.0.0.0/8",
+                "SysmonFlow" => "Microsoft-Windows-Sysmon/Operational",
                 _ => "auto",
             }
         }
@@ -4818,6 +4915,9 @@ mod tests {
             },
             WorkSpecSourceV2::WatchFlow {
                 target: "rule:r1|cidr:10.0.0.0/8|port:22".to_string(),
+            },
+            WorkSpecSourceV2::SysmonFlow {
+                target: "Microsoft-Windows-Sysmon/Operational".to_string(),
             },
         ];
         assert_eq!(v2_variants.len(), CollectionSourceKind::ALL.len());

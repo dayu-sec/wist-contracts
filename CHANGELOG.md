@@ -3,6 +3,27 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.24.0] - 2026-12-20
+
+**Windows Sysmon 网络连接 → 流记录（`wist.sysmon_flow/v1`）与 `SysmonFlow` 来源。**
+
+### 新增
+
+- 模块 `sysmon_flow`：记录 `SysmonFlowRecord`（schema `wist.sysmon_flow/v1`），一条 = 一次
+  Sysmon Event ID 3 连接事件；`traffic_role=endpoint`、`instigated_by` / `initiated_direction`
+  与 `wist.host_flow/v2` 同词表；**不含 `packets` / `bytes`**（Sysmon 没有，不能把未知写成 0）。
+  常量：`RECORD_SCHEMA_V1`、`SOURCE_SYSMON`、`CHANNEL_SYSMON_OPERATIONAL`、
+  `EVENT_ID_NETWORK_CONNECTION`、`PROTOCOL_TCP` / `PROTOCOL_UDP`。
+- `CollectionSourceKind::SysmonFlow`：`target` 只认 `Microsoft-Windows-Sysmon/Operational`
+  （大小写不敏感）；内容形态 `FlowRecords`、执行形态 `periodic_export`、目标模式 `curated_exporter`。
+- `WorkSpecSourceV2::SysmonFlow { target }`，v1 ↔ v2 互转；`EXECUTABLE_SOURCE_KINDS` 增加
+  `SysmonFlow`；`is_executable_source` / `accepts_target` 校验通道名。
+
+### 兼容性
+
+- `CollectionSourceKind::ALL` 由 13 → 14；新增枚举值对穷举 match 的下游是破坏性变更（0.x 次版本）。
+- 旧 v1/v2/v3 报文解析不变；未知 `kind` 仍按未知来源拒绝。
+
 ## [0.23.1] - 2026-12-20
 
 **采集产物来源必填与敏感度保守默认（P1 收口）。**
