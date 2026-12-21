@@ -3,6 +3,18 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.24.1] - 2026-12-21
+
+**Windows 事件日志来源的 Event ID 过滤参数。**
+
+### 新增
+
+- `ExporterEventFilter { include_event_ids, exclude_event_ids }`，只允许挂在
+  `win-evtx-*` 导出器来源上；`WorkSpecSource` / `WorkSpecSourceV2::Exporter` 均可携带，
+  v1/v2/v3 转换时保留；
+- 参数 schema 的 `event_filter` 字段与形状校验；
+- `collection_reason_kind::AGENT_TOO_NEW`：旧单元不适用于超过其上限的新 agent。
+
 ## [0.24.0] - 2026-12-20
 
 **Windows Sysmon 网络连接 → 流记录（`wist.sysmon_flow/v1`）与 `SysmonFlow` 来源。**

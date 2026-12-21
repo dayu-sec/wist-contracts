@@ -589,6 +589,12 @@ pub struct WorkSpecUnit {
 pub struct WorkSpecSource {
     pub kind: String,
     pub target: String,
+    /// Windows 事件日志导出器的 Event ID 过滤（白名单/黑名单）。
+    ///
+    /// 这是**来源参数**（轴 G），不是新的面/来源 kind。空（`None`）不序列化：
+    /// `WorkSpecSource` 是 `deny_unknown_fields` 的，只有真正需要过滤的新单元才会带它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_filter: Option<ExporterEventFilter>,
     /// 怎么读这条来源：`none`（一行一条）| `indented`（行首缩进是上一条的续行）|
     /// `mysql_slow`（`# Time:` 起块）| `postgres_csv`（**引号外**的换行才切记录）。
     ///
@@ -858,6 +864,9 @@ pub enum WorkSpecSourceV2 {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arg: Option<String>,
+        /// Event ID 过滤参数（只对 Windows 事件日志导出器有效）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_filter: Option<ExporterEventFilter>,
     },
     UnifiedLogPredicate {
         predicate: String,
@@ -885,6 +894,75 @@ pub enum WorkSpecSourceV2 {
     SysmonFlow {
         target: String,
     },
+}
+
+/// Windows 事件日志导出器的 Event ID 白名单/黑名单。
+///
+/// 位置：`Exporter` 来源的**参数**，由 contracts 统一定义形状；知识库/网关/agentd 共用
+/// 同一份校验。它不是新的 family、source kind 或授权单位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExporterEventFilter {
+    /// 只保留这些 Event ID；空 = 不设白名单。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_event_ids: Vec<u32>,
+    /// 去掉这些 Event ID；空 = 不设黑名单。与白名单同时存在时先按白名单、再去黑名单。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_event_ids: Vec<u32>,
+}
+
+impl ExporterEventFilter {
+    /// 是否没有任何过滤条件（空过滤器不能表达"全部"以外的东西，解析时应当归一成 None）。
+    pub fn is_empty(&self) -> bool {
+        self.include_event_ids.is_empty() && self.exclude_event_ids.is_empty()
+    }
+
+    /// 形状校验：非空、无重复、无重叠、Event ID 在 Windows 的 0..=65535 范围内。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_empty() {
+            return Err("event_filter 的 include_event_ids / exclude_event_ids 不能都为空".into());
+        }
+        for (name, ids) in [
+            ("include_event_ids", &self.include_event_ids),
+            ("exclude_event_ids", &self.exclude_event_ids),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            for id in ids {
+                if *id > u32::from(u16::MAX) {
+                    return Err(format!("{name} 含超出 Windows EventID 范围的取值 {id}"));
+                }
+                if !seen.insert(*id) {
+                    return Err(format!("{name} 含重复的 EventID {id}"));
+                }
+            }
+        }
+        for id in &self.include_event_ids {
+            if self.exclude_event_ids.contains(id) {
+                return Err(format!(
+                    "EventID {id} 同时在 include_event_ids 和 exclude_event_ids 里"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_event_filter_for_exporter(
+    id: &str,
+    filter: Option<&ExporterEventFilter>,
+) -> Result<(), String> {
+    let Some(filter) = filter else {
+        return Ok(());
+    };
+    if !matches!(
+        id,
+        WIN_EVTX_SYSTEM | WIN_EVTX_APPLICATION | WIN_EVTX_CHANNEL
+    ) {
+        return Err(format!(
+            "event_filter 只允许用于 Windows 事件日志导出器（win-evtx-*），不能用于 {id:?}"
+        ));
+    }
+    filter.validate()
 }
 
 impl WorkSpecSourceV2 {
@@ -916,6 +994,17 @@ impl WorkSpecSourceV2 {
     /// 这条来源对应的内容形态（与 [`CollectionSourceKind::content_kind`] 同源）。
     pub const fn content_kind(&self) -> &'static str {
         self.source_kind().content_kind()
+    }
+
+    /// 校验来源参数里不能由类型系统单独保证的部分（目前是 Event ID 过滤）。
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Exporter {
+            id, event_filter, ..
+        } = self
+        {
+            validate_event_filter_for_exporter(id, event_filter.as_ref())?;
+        }
+        Ok(())
     }
 }
 
@@ -963,9 +1052,11 @@ fn source_v1_to_v2(source: &WorkSpecSource) -> Result<WorkSpecSourceV2, String> 
                     source.target
                 )
             })?;
+            validate_event_filter_for_exporter(id, source.event_filter.as_ref())?;
             Ok(WorkSpecSourceV2::Exporter {
                 id: id.to_string(),
                 arg: arg.map(str::to_string),
+                event_filter: source.event_filter.clone(),
             })
         }
         CollectionSourceKind::UnifiedLogPredicate => {
@@ -1059,6 +1150,7 @@ fn source_v1_to_v2(source: &WorkSpecSource) -> Result<WorkSpecSourceV2, String> 
 
 fn default_v1_source(kind: CollectionSourceKind, target: String) -> WorkSpecSource {
     WorkSpecSource {
+        event_filter: None,
         kind: kind.as_str().to_string(),
         target,
         multiline: default_multiline(),
@@ -1080,6 +1172,7 @@ fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
             filters,
             drop_if_contains,
         } => WorkSpecSource {
+            event_filter: None,
             kind: kind.as_str().to_string(),
             target: target.clone(),
             multiline: multiline.clone(),
@@ -1088,12 +1181,18 @@ fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
             filters: filters.clone(),
             drop_if_contains: drop_if_contains.clone(),
         },
-        WorkSpecSourceV2::Exporter { id, arg } => {
+        WorkSpecSourceV2::Exporter {
+            id,
+            arg,
+            event_filter,
+        } => {
             let target = match arg {
                 Some(arg) => format!("{id}:{arg}"),
                 None => id.clone(),
             };
-            default_v1_source(kind, target)
+            let mut source = default_v1_source(kind, target);
+            source.event_filter = event_filter.clone();
+            source
         }
         WorkSpecSourceV2::UnifiedLogPredicate { predicate } => {
             default_v1_source(kind, predicate.clone())
@@ -1121,6 +1220,11 @@ impl WorkSpecV2 {
                 "WorkSpec schema_version {:?} 不是 {:?}",
                 parsed.schema_version, WORK_SPEC_SCHEMA_VERSION_V2
             )));
+        }
+        for unit in &parsed.units {
+            for source in &unit.sources {
+                source.validate().map_err(WorkSpecError::schema)?;
+            }
         }
         Ok(parsed)
     }
@@ -1212,6 +1316,9 @@ impl WorkSpecV3 {
         }
         for unit in &parsed.units {
             unit.sensitivity.validate().map_err(WorkSpecError::schema)?;
+            for source in &unit.sources {
+                source.validate().map_err(WorkSpecError::schema)?;
+            }
         }
         Ok(parsed)
     }
@@ -1393,6 +1500,7 @@ pub enum SourceParamKind {
     OptionalString,
     StringList,
     ContainerFilters,
+    EventFilter,
 }
 
 /// 一种来源的参数 schema 字段描述（与 [`WorkSpecSourceV2`] 的字段一一对应）。
@@ -1425,6 +1533,7 @@ const FILE_GLOB_PARAMS: &[SourceParamSpec] = &[
 const EXPORTER_PARAMS: &[SourceParamSpec] = &[
     SourceParamSpec::new("id", SourceParamKind::String, true),
     SourceParamSpec::new("arg", SourceParamKind::OptionalString, false),
+    SourceParamSpec::new("event_filter", SourceParamKind::EventFilter, false),
 ];
 const PREDICATE_PARAMS: &[SourceParamSpec] = &[SourceParamSpec::new(
     "predicate",
@@ -2950,9 +3059,11 @@ mod tests {
                 rule_ref: String::new(),
                 requires_privilege: "root".to_string(),
                 sources: vec![WorkSpecSource {
+                    event_filter: None,
                     kind: "SysmonFlow".to_string(),
                     target: "Microsoft-Windows-Sysmon/Operational".to_string(),
                     ..WorkSpecSource {
+                        event_filter: None,
                         kind: String::new(),
                         target: String::new(),
                         multiline: "none".to_string(),
@@ -3078,6 +3189,7 @@ mod tests {
     /// 一条测试来源：只关心 kind / target / multiline 时用它（不带 filters / exclude）。
     fn source(kind: &str, target: &str, multiline: &str) -> WorkSpecSource {
         WorkSpecSource {
+            event_filter: None,
             kind: kind.to_string(),
             target: target.to_string(),
             multiline: multiline.to_string(),
@@ -3091,6 +3203,7 @@ mod tests {
     /// 一条容器来源（`FileGlob` + 给定过滤器）。
     fn container_source(target: &str, filters: ContainerFilters) -> WorkSpecSource {
         WorkSpecSource {
+            event_filter: None,
             filters,
             ..source("FileGlob", target, "none")
         }
@@ -3534,6 +3647,7 @@ mod tests {
                     rule_ref: "agent_uplink".to_string(),
                     requires_privilege: "none".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "MetricInterval".to_string(),
                         target: "15s".to_string(),
                         multiline: "none".to_string(),
@@ -3551,6 +3665,7 @@ mod tests {
                     requires_privilege: "none".to_string(),
                     sources: vec![
                         WorkSpecSource {
+                            event_filter: None,
                             kind: "Exporter".to_string(),
                             target: "praudit(/var/audit)".to_string(),
                             multiline: "none".to_string(),
@@ -3560,6 +3675,7 @@ mod tests {
                             drop_if_contains: Vec::new(),
                         },
                         WorkSpecSource {
+                            event_filter: None,
                             kind: "FileGlob".to_string(),
                             // 显式单路径：单文件采集走 `startup_position` / 检查点的单文件语义。
                             target: "/var/log/install.log".to_string(),
@@ -3604,6 +3720,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "root".to_string(),
             sources: vec![WorkSpecSource {
+                event_filter: None,
                 kind: "FileGlob".to_string(),
                 target: "/var/log/containers/*.log".to_string(),
                 multiline: "none".to_string(),
@@ -3627,6 +3744,7 @@ mod tests {
     #[test]
     fn exclude_globs_round_trip_and_stay_out_of_the_wire_when_empty() {
         let mut source = WorkSpecSource {
+            event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
@@ -3658,6 +3776,7 @@ mod tests {
     #[test]
     fn container_filters_round_trip_and_stay_out_of_the_wire_when_empty() {
         let mut source = WorkSpecSource {
+            event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
@@ -3699,6 +3818,7 @@ mod tests {
         // 策展/页面可能显式写一个空对象（`filters = {}`）：它仍然等于“不过滤”，
         // 不能在线上多出一个键 —— 旧 agent 是 `deny_unknown_fields` 的。
         let source = WorkSpecSource {
+            event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
             multiline: "none".to_string(),
@@ -3862,6 +3982,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: String::new(),
             sources: vec![WorkSpecSource {
+                event_filter: None,
                 kind: "MetricInterval".to_string(),
                 target: target.to_string(),
                 multiline: "none".to_string(),
@@ -3909,6 +4030,7 @@ mod tests {
         assert_eq!(
             v2.units[1].sources[0],
             WorkSpecSourceV2::Exporter {
+                event_filter: None,
                 id: "praudit(/var/audit)".to_string(),
                 arg: None
             }
@@ -4053,6 +4175,7 @@ mod tests {
         assert_eq!(
             v2.units[0].sources[0],
             WorkSpecSourceV2::Exporter {
+                event_filter: None,
                 id: "dmesg".to_string(),
                 arg: Some("panic".to_string())
             }
@@ -4557,6 +4680,7 @@ mod tests {
             rule_ref: "agent_uplink".to_string(),
             requires_privilege: "none".to_string(),
             sources: vec![WorkSpecSource {
+                event_filter: None,
                 kind: CollectionSourceKind::PostgresInstance.as_str().to_string(),
                 target: AUTO_TARGET.to_string(),
                 multiline: "none".to_string(),
@@ -4746,6 +4870,7 @@ mod tests {
     fn v2_file_glob_round_trips_all_parameters() {
         let v1 = WorkSpec {
             units: vec![unit_with_source(WorkSpecSource {
+                event_filter: None,
                 kind: "FileGlob".to_string(),
                 target: "/var/log/containers/*.log".to_string(),
                 multiline: "indented".to_string(),
@@ -4894,6 +5019,7 @@ mod tests {
                 drop_if_contains: Vec::new(),
             },
             WorkSpecSourceV2::Exporter {
+                event_filter: None,
                 id: "dmesg".to_string(),
                 arg: None,
             },
@@ -5126,8 +5252,89 @@ mod tests {
                 .iter()
                 .map(|param| param.name)
                 .collect::<Vec<_>>(),
-            vec!["id", "arg"]
+            vec!["id", "arg", "event_filter"]
         );
+    }
+
+    #[test]
+    fn exporter_event_filter_roundtrips_through_v1_and_v2() {
+        let mut source = source(
+            "Exporter",
+            "win-evtx-channel:Microsoft-Windows-PowerShell/Operational",
+            "none",
+        );
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![4104],
+            exclude_event_ids: vec![],
+        };
+        source.event_filter = Some(filter.clone());
+
+        let v1 = WorkSpec {
+            units: vec![unit_with_source(source)],
+        };
+        let v2 = v1.to_v2().expect("filter allowed on evtx exporter");
+        let WorkSpecSourceV2::Exporter { event_filter, .. } = &v2.units[0].sources[0] else {
+            panic!("expected exporter source");
+        };
+        assert_eq!(event_filter.as_ref(), Some(&filter));
+        assert_eq!(v2.to_v1().units[0].sources[0].event_filter, Some(filter));
+
+        let encoded = v2.encode().expect("encode");
+        assert!(
+            encoded.contains(r#""include_event_ids":[4104]"#),
+            "{encoded}"
+        );
+    }
+
+    #[test]
+    fn exporter_event_filter_is_validated() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![1, 2, 3],
+            exclude_event_ids: vec![],
+        };
+        assert!(filter.validate().is_ok());
+        assert!(
+            ExporterEventFilter {
+                include_event_ids: vec![],
+                exclude_event_ids: vec![],
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ExporterEventFilter {
+                include_event_ids: vec![1],
+                exclude_event_ids: vec![1],
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ExporterEventFilter {
+                include_event_ids: vec![65536],
+                exclude_event_ids: vec![],
+            }
+            .validate()
+            .is_err()
+        );
+
+        // event_filter 只属于 Windows 事件日志导出器。
+        let mut dmesg = source("Exporter", "dmesg", "none");
+        dmesg.event_filter = Some(filter.clone());
+        assert!(
+            WorkSpec {
+                units: vec![unit_with_source(dmesg)],
+            }
+            .to_v2()
+            .is_err()
+        );
+
+        // 直接解析 v2 也不能绕过校验。
+        let raw = r#"{"schema_version":"v2","units":[{"unit_id":"u","capability":"collect_logs","sources":[{"kind":"Exporter","id":"win-evtx-channel","arg":"Security","event_filter":{"include_event_ids":[4624,4624]}}]}]}"#;
+        assert!(matches!(
+            WorkSpecV2::parse(raw),
+            Err(WorkSpecError::Schema(_))
+        ));
     }
 
     #[test]

@@ -321,6 +321,8 @@ pub mod collection_reason_kind {
     pub const COLLECT_NOT_READY: &str = "collect_not_ready";
     /// 本机 agentd 版本低于单元要求的最低版本。
     pub const AGENT_TOO_OLD: &str = "agent_too_old";
+    /// 本机 agentd 版本高于单元声明的最高版本（旧单元只服务旧 agent）。
+    pub const AGENT_TOO_NEW: &str = "agent_too_new";
     /// `match` 条件判为不满足（本机确实不需要/没有）。
     pub const MATCH_UNSATISFIED: &str = "match_unsatisfied";
     /// 事实没采到，无法判定（未探测 ≠ 不满足）。
@@ -355,6 +357,7 @@ pub mod collection_reason_kind {
         SHARING_VIOLATION,
         COLLECT_NOT_READY,
         AGENT_TOO_OLD,
+        AGENT_TOO_NEW,
         MATCH_UNSATISFIED,
         FACT_NOT_COLLECTED,
         UNREADABLE,
