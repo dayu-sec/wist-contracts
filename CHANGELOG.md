@@ -14,6 +14,7 @@
   v1/v2/v3 转换时保留；
 - 参数 schema 的 `event_filter` 字段与形状校验；
 - `collection_reason_kind::AGENT_TOO_NEW`：旧单元不适用于超过其上限的新 agent。
+- `TelemetryRecord.host_ip` / `DataFrame.host_ip`：可选的主机 IPv4 信封事实；旧记录/旧帧缺省为空，帧上为空时不序列化。
 
 ## [0.24.0] - 2026-12-20
 

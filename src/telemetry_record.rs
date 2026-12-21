@@ -28,6 +28,10 @@ pub struct TelemetryRecord {
     pub family: String,
     #[serde(default)]
     pub unit: String,
+    /// 来源主机的 IPv4（主机事实，不按事件重复解析）。只对能确定到平台源地址的
+    /// 采集通道填写；旧 spool / 旧记录缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ip: Option<String>,
     /// Kubernetes 容器日志的来源身份（可选，见 [`PodLogRef`]）。
     ///
     /// 为什么单开一个字段而不是并进 `container`：`container` 是 Docker 与 k8s **共用**的
@@ -141,6 +145,7 @@ impl TelemetryRecord {
             source_path,
             family: String::new(),
             unit: String::new(),
+            host_ip: None,
             pod_log: None,
             body,
             file_offset,
@@ -183,6 +188,12 @@ impl TelemetryRecord {
     /// 带上网关物化的有效敏感度元数据（`WorkSpec v3`）。
     pub fn with_sensitivity(mut self, sensitivity: Option<UnitSensitivity>) -> Self {
         self.sensitivity = sensitivity;
+        self
+    }
+
+    /// 带上来源主机的 IPv4。主机身份放在信封而不是逐事件复制；没有可确定的地址时保持 `None`。
+    pub fn with_host_ip(mut self, host_ip: Option<String>) -> Self {
+        self.host_ip = host_ip;
         self
     }
 
@@ -239,6 +250,9 @@ pub struct DataFrame {
     pub family: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
+    /// 来源主机的 IPv4（主机事实）；空则不出现在帧里，旧帧/非采集帧逐字节不变。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_ip: String,
     /// k8s 容器日志的来源身份（见 [`PodLogRef`]）。平铺进信封：数据面按 `namespace` /
     /// `service` 分派，不该再多解一层。空则**不出现在帧里**（与 `family`/`unit` 同口径）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -276,6 +290,7 @@ impl From<&TelemetryRecord> for DataFrame {
             command_id: String::new(),
             family: record.family.clone(),
             unit: record.unit.clone(),
+            host_ip: record.host_ip.clone().unwrap_or_default(),
             node_name: record
                 .pod_log
                 .as_ref()
@@ -329,6 +344,7 @@ impl DataFrame {
             command_id: String::new(),
             family: String::new(),
             unit: String::new(),
+            host_ip: String::new(),
             node_name: String::new(),
             namespace: String::new(),
             sensitivity: None,
@@ -744,5 +760,27 @@ mod tests {
         let old = r#"{"schema_version":"v1","observed_at":"t","input_id":"i","source_path":"p","body":"b","file_offset":0,"file_offset_end":1}"#;
         let decoded: TelemetryRecord = serde_json::from_str(old).expect("deserialize");
         assert_eq!(decoded.sensitivity, None);
+    }
+
+    #[test]
+    fn host_ip_is_an_optional_envelope_fact() {
+        let without = DataFrame::from(&record());
+        assert_eq!(without.host_ip, "");
+        let json = serde_json::to_string(&without).expect("serialize");
+        assert!(!json.contains("host_ip"), "{json}");
+
+        let with = record().with_host_ip(Some("10.0.0.5".to_string()));
+        let frame = DataFrame::from(&with);
+        assert_eq!(frame.host_ip, "10.0.0.5");
+        let json = serde_json::to_string(&frame).expect("serialize");
+        assert!(json.contains(r#""host_ip":"10.0.0.5""#), "{json}");
+        let back: DataFrame = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.host_ip, "10.0.0.5");
+
+        // 旧帧没有 host_ip：解成空串，不把未知地址伪造成地址。
+        let old: DataFrame =
+            serde_json::from_str(r#"{"schema":"v1","agent":"a","ts":"t","seq":1}"#)
+                .expect("deserialize");
+        assert_eq!(old.host_ip, "");
     }
 }
