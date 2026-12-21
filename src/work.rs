@@ -5335,6 +5335,63 @@ mod tests {
             WorkSpecV2::parse(raw),
             Err(WorkSpecError::Schema(_))
         ));
+
+        // 只设黑名单也是合法过滤器；EventID 上限 65535 仍应通过。
+        assert!(
+            ExporterEventFilter {
+                include_event_ids: vec![],
+                exclude_event_ids: vec![1, 65535],
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn exporter_event_filter_survives_v3_and_v3_rejects_bad_shape() {
+        let mut source = source(
+            "Exporter",
+            "win-evtx-channel:Microsoft-Windows-PowerShell/Operational",
+            "none",
+        );
+        source.event_filter = Some(ExporterEventFilter {
+            include_event_ids: vec![4104],
+            exclude_event_ids: vec![],
+        });
+        let mut unit = unit_with_source(source);
+        unit.sensitivity = Some(UnitSensitivity::conservative());
+        let v1 = WorkSpec { units: vec![unit] };
+        let encoded = v1
+            .encode_for_schema(WORK_SPEC_SCHEMA_VERSION_V3)
+            .expect("v3 encode");
+        let decoded = WorkSpec::parse_any(&encoded).expect("v3 parse");
+        assert_eq!(
+            decoded.units[0].sources[0].event_filter,
+            Some(ExporterEventFilter {
+                include_event_ids: vec![4104],
+                exclude_event_ids: vec![],
+            })
+        );
+
+        let malformed = serde_json::json!({
+            "schema_version": "v3",
+            "units": [{
+                "unit_id": "u",
+                "capability": "collect_logs",
+                "sources": [{
+                    "kind": "Exporter",
+                    "id": "win-evtx-channel",
+                    "arg": "Security",
+                    "event_filter": { "include_event_ids": [4624, 4624] }
+                }],
+                "sensitivity": UnitSensitivity::conservative()
+            }]
+        })
+        .to_string();
+        assert!(matches!(
+            WorkSpecV3::parse(&malformed),
+            Err(WorkSpecError::Schema(_))
+        ));
     }
 
     #[test]
