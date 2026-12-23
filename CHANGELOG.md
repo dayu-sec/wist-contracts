@@ -3,6 +3,16 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.24.2] - 2026-12-23
+
+### 修复
+
+- `FileGlob` / `is_file_target` / `is_explicit_path` / `is_glob_path` 接受 Windows 绝对路径：
+  盘符（`C:\...` / `C:/...`）、UNC（`\\server\share\...`）以及扩展长度前缀
+  （`\\?\C:\...`、`\\?\UNC\...`）。此前只认 Unix 前导 `/`，网关会拒绝所有 Windows 文件日志单元。
+- `has_glob_meta` 不再把 `\\?\` / `\\.\` 前缀中的 `?` 当通配符；`**`、相对路径、
+  `\\.\` 设备命名空间及服务器/共享名里的通配符仍拒绝。
+
 ## [0.24.1] - 2026-12-21
 
 **Windows 事件日志来源的 Event ID 过滤参数。**

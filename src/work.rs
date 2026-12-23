@@ -2568,7 +2568,63 @@ pub const EXECUTABLE_SOURCE_KINDS: &[&str] = &[
 
 /// 目标里有没有通配元字符 —— 有就说明它不是**显式单路径**。
 pub fn has_glob_meta(target: &str) -> bool {
-    target.contains(['*', '?', '['])
+    // Windows 扩展/设备前缀里的 `?` / `.` 是前缀的一部分，不是通配符。
+    let normalized = target.replace('\\', "/");
+    let body = if normalized.starts_with("//?/") || normalized.starts_with("//./") {
+        &normalized[4..]
+    } else {
+        normalized.as_str()
+    };
+    body.contains(['*', '?', '['])
+}
+
+/// Windows 本地文件目标的绝对形态：盘符、UNC、`\\?\C:\...`、`\\?\UNC\...`。
+///
+/// 只认路径形状，不做文件系统访问。网关跑在 Linux 上时也要能验证 Windows 单元，
+/// 因此这里不能依赖 `cfg!(windows)`。
+fn is_windows_absolute_file_target(target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let normalized = target.replace('\\', "/");
+    let invalid_name = |name: &str| name.is_empty() || has_glob_meta(name);
+
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("unc/") {
+            let rest = &rest[4..];
+            let mut parts = rest.split('/');
+            let server = parts.next().unwrap_or_default();
+            let share = parts.next().unwrap_or_default();
+            return !invalid_name(server) && !invalid_name(share);
+        }
+        let bytes = rest.as_bytes();
+        return bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+    }
+    if normalized.starts_with("//") {
+        // `//server/share/...` 是 UNC；`///` 与设备命名空间 `//./` 拒绝。
+        if normalized.starts_with("///") || normalized.starts_with("//./") {
+            return false;
+        }
+        let mut parts = normalized[2..].split('/');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        return !invalid_name(server) && !invalid_name(share);
+    }
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_unix_absolute_file_target(target: &str) -> bool {
+    // `//?/` / `//./` 是 Windows 扩展/设备前缀；即使写成正斜杠也不能被当成
+    // Unix 绝对路径放行（否则 `\\.\` 设备命名空间会绕过 Windows 目标的拒绝）。
+    target.starts_with('/') && !target.starts_with("//?/") && !target.starts_with("//./")
 }
 
 /// 这个目标是不是采集端今天**真能打开**的路径：**绝对路径、无通配**。
@@ -2581,7 +2637,8 @@ pub fn has_glob_meta(target: &str) -> bool {
 /// 「采集端接不接得了」的口径；本函数只留给**单文件**场景（例如「一个显式路径能否参与
 /// 存在性裁剪」：那一步只能对显式路径做，探测不到的路径不能当不存在）。
 pub fn is_explicit_path(target: &str) -> bool {
-    target.starts_with('/') && !has_glob_meta(target)
+    (is_unix_absolute_file_target(target) || is_windows_absolute_file_target(target))
+        && !has_glob_meta(target)
 }
 
 /// 这个目标是不是**受支持的文件族 glob**：**绝对路径、有通配、不含 `**`**。
@@ -2590,7 +2647,9 @@ pub fn is_explicit_path(target: &str) -> bool {
 /// （`literal_separator`），递归展开既没实现也无法给出上限 —— 让它在目录装载期就被挡住，
 /// 比让 agent 每轮报一次 IO 错误好。
 pub fn is_glob_path(target: &str) -> bool {
-    target.starts_with('/') && has_glob_meta(target) && !target.contains("**")
+    (is_unix_absolute_file_target(target) || is_windows_absolute_file_target(target))
+        && has_glob_meta(target)
+        && !target.contains("**")
 }
 
 /// 这个目标是不是采集端**能承接的文件目标**：显式绝对路径，或受支持的文件族 glob。
@@ -2984,6 +3043,54 @@ mod tests {
         assert!(!is_file_target("relative/*.log"));
         // 空目标不是文件目标。
         assert!(!is_file_target(""));
+    }
+
+    #[test]
+    fn windows_file_targets_accept_drive_unc_and_verbatim_absolute_paths() {
+        for target in [
+            r"C:\logs\app.log",
+            r"C:/logs/app.log",
+            r"\\server\share\logs\app.log",
+            r"\\?\C:\very\long\logs\app.log",
+            r"\\?\UNC\server\share\logs\app.log",
+            r"\\?\unc\server\share\logs\app.log",
+        ] {
+            assert!(is_explicit_path(target), "{target}");
+            assert!(is_file_target(target), "{target}");
+            assert!(is_executable_source("FileGlob", target), "{target}");
+            assert!(!is_glob_path(target), "{target}");
+        }
+        for target in [
+            r"C:\logs\*.log",
+            r"C:/logs/*.log",
+            r"\\server\share\logs\*.log",
+            r"\\?\C:\very\long\logs\*.log",
+            r"\\?\UNC\server\share\logs\app?.log",
+        ] {
+            assert!(is_glob_path(target), "{target}");
+            assert!(is_file_target(target), "{target}");
+            assert!(is_executable_source("FileGlob", target), "{target}");
+            assert!(!is_explicit_path(target), "{target}");
+        }
+        // 扩展前缀里的 `?` / `.` 是设备前缀，不是通配符。
+        assert!(!has_glob_meta(r"\\?\C:\very\long\logs\app.log"));
+        assert!(!has_glob_meta(r"\\.\C:\logs\app.log"));
+        assert!(has_glob_meta(r"\\?\C:\very\long\logs\*.log"));
+
+        for target in [
+            r"logs\*.log",
+            r"C:logs\*.log",
+            r"\\.\C:\logs\*.log",
+            r"//./C:/logs/*.log",
+            r"C:\logs\**\*.log",
+            r"\\server\share\**\*.log",
+            r"\\?\C:\logs\**\app.log",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\*.log",
+            r"",
+        ] {
+            assert!(!is_file_target(target), "{target}");
+            assert!(!is_executable_source("FileGlob", target), "{target}");
+        }
     }
 
     #[test]
