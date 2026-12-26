@@ -445,7 +445,7 @@ const INVESTIGATION_TOPICS_ARRAY: [InvestigationTopicSpec; 8] = [
     InvestigationTopicSpec {
         id: "weak-passwords",
         title: "弱口令",
-        summary: "用随知识库下发的弱口令字典核对本机账号口令（仅本机比对，不回传哈希/明文）",
+        summary: "用随独立弱口令字典库下发的弱口令字典核对本机账号口令（仅本机比对，不回传哈希/明文）",
         kind: InvestigationTopicKind::EvidenceTable,
         execution_shape: InvestigationExecutionShape::OneShot,
         side_effect: InvestigationSideEffect::None,

@@ -3,6 +3,12 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- `weak-passwords` 题面 summary 口径改为“随独立弱口令字典库下发”（字典不再随 `wist-knowledge` 发布）。
+
 ## [0.24.3] - 2026-12-26
 
 ### 新增
