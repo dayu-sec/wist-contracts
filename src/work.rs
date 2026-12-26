@@ -589,6 +589,13 @@ pub struct WorkSpecUnit {
 pub struct WorkSpecSource {
     pub kind: String,
     pub target: String,
+    /// 文件指标来源（`kind = FileMetrics`）的完整参数。
+    ///
+    /// v1 的 `kind`/`target` 平铺结构装不下 `name_field` / `value_field` /
+    /// `label_fields` 等参数，所以用一个可选子对象承载；其它 kind 为 `None`。
+    /// 空值不序列化：旧 agent 的 `WorkSpecSource` 是 `deny_unknown_fields` 的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_metrics: Option<FileMetricsSource>,
     /// Windows 事件日志导出器的 Event ID 过滤（白名单/黑名单）。
     ///
     /// 这是**来源参数**（轴 G），不是新的面/来源 kind。空（`None`）不序列化：
@@ -894,6 +901,130 @@ pub enum WorkSpecSourceV2 {
     SysmonFlow {
         target: String,
     },
+    /// 本地文件指标来源：周期增量读取一个指标记录文件，按记录原样透传
+    /// `name` / `value` / `timestamp` / 允许的 label。
+    FileMetrics {
+        path: String,
+        interval: String,
+        #[serde(default = "default_file_metrics_format")]
+        format: String,
+        #[serde(default = "default_file_metrics_name_field")]
+        name_field: String,
+        #[serde(default = "default_file_metrics_value_field")]
+        value_field: String,
+        #[serde(
+            default = "default_file_metrics_timestamp_field",
+            skip_serializing_if = "is_default_file_metrics_timestamp_field"
+        )]
+        timestamp_field: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        label_fields: Vec<String>,
+        #[serde(default = "default_file_metrics_startup_position")]
+        startup_position: String,
+    },
+}
+
+/// 文件指标来源参数（`WorkSpecSource.file_metrics` 与 `WorkSpecSourceV2::FileMetrics` 共用形状）。
+///
+/// 这是机制参数：agentd 只负责按字段读取和透传，不解释指标名和值语义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMetricsSource {
+    /// 绝对路径文件（不支持 glob；轮转由采集端按 inode 跟随）。
+    pub path: String,
+    /// 读取周期（如 `15s` / `5m`）。
+    pub interval: String,
+    /// 文件格式；首期只支持 `jsonl`。
+    #[serde(default = "default_file_metrics_format")]
+    pub format: String,
+    /// 指标名字段名。
+    #[serde(default = "default_file_metrics_name_field")]
+    pub name_field: String,
+    /// 指标值字段名。
+    #[serde(default = "default_file_metrics_value_field")]
+    pub value_field: String,
+    /// 时间戳字段名（Unix 毫秒）；`None` = 不带时间戳。
+    #[serde(default = "default_file_metrics_timestamp_field")]
+    pub timestamp_field: Option<String>,
+    /// 允许透传为 label 的记录字段名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_fields: Vec<String>,
+    /// 首次读到文件时从哪开始：`tail`（默认，只采新增）| `head`（从头读）。
+    #[serde(default = "default_file_metrics_startup_position")]
+    pub startup_position: String,
+}
+
+fn default_file_metrics_format() -> String {
+    "jsonl".to_string()
+}
+
+fn default_file_metrics_name_field() -> String {
+    "__name__".to_string()
+}
+
+fn default_file_metrics_value_field() -> String {
+    "values".to_string()
+}
+
+fn default_file_metrics_timestamp_field() -> Option<String> {
+    Some("ts".to_string())
+}
+
+fn is_default_file_metrics_timestamp_field(value: &Option<String>) -> bool {
+    value.as_deref() == Some("ts")
+}
+
+fn default_file_metrics_startup_position() -> String {
+    "tail".to_string()
+}
+
+impl FileMetricsSource {
+    /// 形状校验：路径必须是绝对显式文件、周期合法、格式/字段名合法。
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_explicit_path(&self.path) {
+            return Err(format!(
+                "FileMetrics.path {:?} 必须是绝对文件路径（不支持 glob / 相对路径）",
+                self.path
+            ));
+        }
+        if parse_interval_seconds(&self.interval).is_none() {
+            return Err(format!(
+                "FileMetrics.interval {:?} 不是合法周期（如 15s / 5m）",
+                self.interval
+            ));
+        }
+        if self.format != "jsonl" {
+            return Err(format!(
+                "FileMetrics.format {:?} 暂不支持（首期只支持 jsonl）",
+                self.format
+            ));
+        }
+        for (name, value) in [
+            ("name_field", &self.name_field),
+            ("value_field", &self.value_field),
+        ] {
+            if value.trim().is_empty() || value.chars().any(char::is_control) {
+                return Err(format!("FileMetrics.{name} 不能为空或含控制字符"));
+            }
+        }
+        if let Some(field) = &self.timestamp_field
+            && (field.trim().is_empty() || field.chars().any(char::is_control))
+        {
+            return Err("FileMetrics.timestamp_field 不能为空或含控制字符".to_string());
+        }
+        for field in &self.label_fields {
+            if field.trim().is_empty() || field.chars().any(char::is_control) {
+                return Err("FileMetrics.label_fields 不能含空值或控制字符".to_string());
+            }
+        }
+        if !matches!(self.startup_position.as_str(), "tail" | "head") {
+            return Err(format!(
+                "FileMetrics.startup_position {:?} 不在词表 [tail, head] 里",
+                self.startup_position
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Windows 事件日志导出器的 Event ID 白名单/黑名单。
@@ -983,6 +1114,7 @@ impl WorkSpecSourceV2 {
             Self::InterfaceFlow { .. } => CollectionSourceKind::InterfaceFlow,
             Self::WatchFlow { .. } => CollectionSourceKind::WatchFlow,
             Self::SysmonFlow { .. } => CollectionSourceKind::SysmonFlow,
+            Self::FileMetrics { .. } => CollectionSourceKind::FileMetrics,
         }
     }
 
@@ -996,13 +1128,33 @@ impl WorkSpecSourceV2 {
         self.source_kind().content_kind()
     }
 
-    /// 校验来源参数里不能由类型系统单独保证的部分（目前是 Event ID 过滤）。
+    /// 校验来源参数里不能由类型系统单独保证的部分（Event ID 过滤 / 文件指标参数）。
     pub fn validate(&self) -> Result<(), String> {
-        if let Self::Exporter {
-            id, event_filter, ..
-        } = self
-        {
-            validate_event_filter_for_exporter(id, event_filter.as_ref())?;
+        match self {
+            Self::Exporter {
+                id, event_filter, ..
+            } => validate_event_filter_for_exporter(id, event_filter.as_ref())?,
+            Self::FileMetrics {
+                path,
+                interval,
+                format,
+                name_field,
+                value_field,
+                timestamp_field,
+                label_fields,
+                startup_position,
+            } => FileMetricsSource {
+                path: path.clone(),
+                interval: interval.clone(),
+                format: format.clone(),
+                name_field: name_field.clone(),
+                value_field: value_field.clone(),
+                timestamp_field: timestamp_field.clone(),
+                label_fields: label_fields.clone(),
+                startup_position: startup_position.clone(),
+            }
+            .validate()?,
+            _ => {}
         }
         Ok(())
     }
@@ -1145,12 +1297,35 @@ fn source_v1_to_v2(source: &WorkSpecSource) -> Result<WorkSpecSourceV2, String> 
                 target: source.target.clone(),
             })
         }
+        CollectionSourceKind::FileMetrics => {
+            let config = source.file_metrics.clone().ok_or_else(|| {
+                "FileMetrics 来源缺少 file_metrics 参数（path / interval 等）".to_string()
+            })?;
+            if config.path != source.target {
+                return Err(format!(
+                    "FileMetrics target {:?} 与 file_metrics.path {:?} 不一致",
+                    source.target, config.path
+                ));
+            }
+            config.validate()?;
+            Ok(WorkSpecSourceV2::FileMetrics {
+                path: config.path,
+                interval: config.interval,
+                format: config.format,
+                name_field: config.name_field,
+                value_field: config.value_field,
+                timestamp_field: config.timestamp_field,
+                label_fields: config.label_fields,
+                startup_position: config.startup_position,
+            })
+        }
     }
 }
 
 fn default_v1_source(kind: CollectionSourceKind, target: String) -> WorkSpecSource {
     WorkSpecSource {
         event_filter: None,
+        file_metrics: None,
         kind: kind.as_str().to_string(),
         target,
         multiline: default_multiline(),
@@ -1173,6 +1348,7 @@ fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
             drop_if_contains,
         } => WorkSpecSource {
             event_filter: None,
+            file_metrics: None,
             kind: kind.as_str().to_string(),
             target: target.clone(),
             multiline: multiline.clone(),
@@ -1208,6 +1384,29 @@ fn source_v2_to_v1(source: &WorkSpecSourceV2) -> WorkSpecSource {
         | WorkSpecSourceV2::InterfaceFlow { target }
         | WorkSpecSourceV2::WatchFlow { target }
         | WorkSpecSourceV2::SysmonFlow { target } => default_v1_source(kind, target.clone()),
+        WorkSpecSourceV2::FileMetrics {
+            path,
+            interval,
+            format,
+            name_field,
+            value_field,
+            timestamp_field,
+            label_fields,
+            startup_position,
+        } => {
+            let mut source = default_v1_source(kind, path.clone());
+            source.file_metrics = Some(FileMetricsSource {
+                path: path.clone(),
+                interval: interval.clone(),
+                format: format.clone(),
+                name_field: name_field.clone(),
+                value_field: value_field.clone(),
+                timestamp_field: timestamp_field.clone(),
+                label_fields: label_fields.clone(),
+                startup_position: startup_position.clone(),
+            });
+            source
+        }
     }
 }
 
@@ -1550,6 +1749,16 @@ const TARGET_PARAMS: &[SourceParamSpec] = &[SourceParamSpec::new(
     SourceParamKind::String,
     true,
 )];
+const FILE_METRICS_PARAMS: &[SourceParamSpec] = &[
+    SourceParamSpec::new("path", SourceParamKind::String, true),
+    SourceParamSpec::new("interval", SourceParamKind::String, true),
+    SourceParamSpec::new("format", SourceParamKind::String, false),
+    SourceParamSpec::new("name_field", SourceParamKind::String, false),
+    SourceParamSpec::new("value_field", SourceParamKind::String, false),
+    SourceParamSpec::new("timestamp_field", SourceParamKind::OptionalString, false),
+    SourceParamSpec::new("label_fields", SourceParamKind::StringList, false),
+    SourceParamSpec::new("startup_position", SourceParamKind::String, false),
+];
 
 /// 一种来源的参数 schema（轴 G；D2）：契约可构造即合法，未知字段由 `deny_unknown_fields` 拒绝。
 pub const fn source_param_schema(kind: CollectionSourceKind) -> &'static [SourceParamSpec] {
@@ -1568,6 +1777,7 @@ pub const fn source_param_schema(kind: CollectionSourceKind) -> &'static [Source
         | CollectionSourceKind::InterfaceFlow
         | CollectionSourceKind::WatchFlow
         | CollectionSourceKind::SysmonFlow => TARGET_PARAMS,
+        CollectionSourceKind::FileMetrics => FILE_METRICS_PARAMS,
     }
 }
 
@@ -1687,6 +1897,9 @@ pub enum CollectionSourceKind {
     /// 与 `HostFlow` / `WatchFlow` 的关键差别：没有网卡/流量字节（Sysmon 给不了），
     /// 一条记录 = 一次连接事件，不是窗口聚合；因此记录 schema 单独一套。
     SysmonFlow,
+    /// 本地文件指标来源：周期增量读取文件里的指标记录，按记录原样透传
+    /// `name` / `value` / `timestamp` / label（agentd 不解释指标名与值语义）。
+    FileMetrics,
 }
 
 impl CollectionSourceKind {
@@ -1701,7 +1914,8 @@ impl CollectionSourceKind {
             | Self::PostgresInstance
             | Self::DorisCluster
             | Self::KeyProcessMetrics
-            | Self::ContainerMetrics => execution_shape::PERIODIC_METRIC,
+            | Self::ContainerMetrics
+            | Self::FileMetrics => execution_shape::PERIODIC_METRIC,
             Self::HostFlow | Self::InterfaceFlow => execution_shape::WINDOW_AGGREGATE,
             Self::WatchFlow => execution_shape::RULE_WATCH,
             Self::SysmonFlow => execution_shape::PERIODIC_EXPORT,
@@ -1711,7 +1925,7 @@ impl CollectionSourceKind {
     /// 谁决定这条来源的目标（轴 C；D2）。
     pub const fn target_mode(self) -> &'static str {
         match self {
-            Self::FileGlob => target_mode::CURATED_PATH,
+            Self::FileGlob | Self::FileMetrics => target_mode::CURATED_PATH,
             Self::Exporter => target_mode::CURATED_EXPORTER,
             Self::UnifiedLogPredicate => target_mode::CURATED_PREDICATE,
             Self::MetricInterval => target_mode::INTERVAL,
@@ -1733,7 +1947,7 @@ impl CollectionSourceKind {
         source_param_schema(self)
     }
 
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::FileGlob,
         Self::Exporter,
         Self::UnifiedLogPredicate,
@@ -1748,6 +1962,7 @@ impl CollectionSourceKind {
         Self::InterfaceFlow,
         Self::WatchFlow,
         Self::SysmonFlow,
+        Self::FileMetrics,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1766,6 +1981,7 @@ impl CollectionSourceKind {
             Self::InterfaceFlow => "InterfaceFlow",
             Self::WatchFlow => "WatchFlow",
             Self::SysmonFlow => "SysmonFlow",
+            Self::FileMetrics => "FileMetrics",
         }
     }
 
@@ -1781,7 +1997,8 @@ impl CollectionSourceKind {
             | Self::PostgresInstance
             | Self::DorisCluster
             | Self::KeyProcessMetrics
-            | Self::ContainerMetrics => content_kind::METRICS,
+            | Self::ContainerMetrics
+            | Self::FileMetrics => content_kind::METRICS,
             Self::HostFlow | Self::InterfaceFlow | Self::WatchFlow | Self::SysmonFlow => {
                 content_kind::FLOW_RECORDS
             }
@@ -1868,6 +2085,7 @@ impl CollectionSourceKind {
             Self::MysqlInstance => Some("mysql_metrics"),
             Self::PostgresInstance => Some("pg_metrics"),
             Self::DorisCluster => Some("doris_metrics"),
+            Self::FileMetrics => Some("file_metrics"),
             _ => None,
         }
     }
@@ -2604,12 +2822,12 @@ fn is_windows_absolute_file_target(target: &str) -> bool {
             && bytes[1] == b':'
             && bytes[2] == b'/';
     }
-    if normalized.starts_with("//") {
+    if let Some(stripped) = normalized.strip_prefix("//") {
         // `//server/share/...` 是 UNC；`///` 与设备命名空间 `//./` 拒绝。
         if normalized.starts_with("///") || normalized.starts_with("//./") {
             return false;
         }
-        let mut parts = normalized[2..].split('/');
+        let mut parts = stripped.split('/');
         let server = parts.next().unwrap_or_default();
         let share = parts.next().unwrap_or_default();
         return !invalid_name(server) && !invalid_name(share);
@@ -2884,6 +3102,8 @@ pub fn is_executable_source(kind: &str, target: &str) -> bool {
         "WatchFlow" => CollectionSourceKind::WatchFlow.accepts_target(target),
         // Sysmon 网络连接：target 必须是 Sysmon Operational 通道名。
         "SysmonFlow" => CollectionSourceKind::SysmonFlow.accepts_target(target),
+        // 文件指标：target 是绝对显式文件路径。
+        "FileMetrics" => is_explicit_path(target),
         _ => false,
     }
 }
@@ -3166,10 +3386,12 @@ mod tests {
                 rule_ref: String::new(),
                 requires_privilege: "root".to_string(),
                 sources: vec![WorkSpecSource {
+                    file_metrics: None,
                     event_filter: None,
                     kind: "SysmonFlow".to_string(),
                     target: "Microsoft-Windows-Sysmon/Operational".to_string(),
                     ..WorkSpecSource {
+                        file_metrics: None,
                         event_filter: None,
                         kind: String::new(),
                         target: String::new(),
@@ -3196,6 +3418,78 @@ mod tests {
             back.units[0].sources[0].target,
             "Microsoft-Windows-Sysmon/Operational"
         );
+    }
+
+    #[test]
+    fn file_metrics_source_round_trips_between_v1_and_v2() {
+        let v1 = WorkSpec {
+            units: vec![WorkSpecUnit {
+                unit_id: "file-metrics-wparse".to_string(),
+                capability: "collect_metrics".to_string(),
+                rule_ref: String::new(),
+                requires_privilege: "none".to_string(),
+                sources: vec![WorkSpecSource {
+                    kind: "FileMetrics".to_string(),
+                    target: "/var/lib/wparse/monitor.jsonl".to_string(),
+                    file_metrics: Some(FileMetricsSource {
+                        path: "/var/lib/wparse/monitor.jsonl".to_string(),
+                        interval: "15s".to_string(),
+                        format: "jsonl".to_string(),
+                        name_field: "__name__".to_string(),
+                        value_field: "values".to_string(),
+                        timestamp_field: Some("ts".to_string()),
+                        label_fields: vec!["sink_group".to_string()],
+                        startup_position: "tail".to_string(),
+                    }),
+                    event_filter: None,
+                    multiline: default_multiline(),
+                    exclude_globs: Vec::new(),
+                    suffixes: Vec::new(),
+                    filters: ContainerFilters::default(),
+                    drop_if_contains: Vec::new(),
+                }],
+                sensitivity: None,
+            }],
+        };
+        assert!(is_executable_source(
+            "FileMetrics",
+            "/var/lib/wparse/monitor.jsonl"
+        ));
+        assert!(!is_executable_source("FileMetrics", "relative.jsonl"));
+        let v2 = v1.to_v2().expect("FileMetrics upgrades to v2");
+        assert_eq!(
+            v2.units[0].sources,
+            vec![WorkSpecSourceV2::FileMetrics {
+                path: "/var/lib/wparse/monitor.jsonl".to_string(),
+                interval: "15s".to_string(),
+                format: "jsonl".to_string(),
+                name_field: "__name__".to_string(),
+                value_field: "values".to_string(),
+                timestamp_field: Some("ts".to_string()),
+                label_fields: vec!["sink_group".to_string()],
+                startup_position: "tail".to_string(),
+            }]
+        );
+        let back = v2.to_v1();
+        assert_eq!(back.units[0].sources[0].kind, "FileMetrics");
+        assert_eq!(
+            back.units[0].sources[0]
+                .file_metrics
+                .as_ref()
+                .map(|c| c.label_fields.clone()),
+            Some(vec!["sink_group".to_string()])
+        );
+        let bad = FileMetricsSource {
+            path: "/var/lib/wparse/monitor.jsonl".to_string(),
+            interval: "15s".to_string(),
+            format: "csv".to_string(),
+            name_field: "__name__".to_string(),
+            value_field: "values".to_string(),
+            timestamp_field: Some("ts".to_string()),
+            label_fields: Vec::new(),
+            startup_position: "tail".to_string(),
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]
@@ -3296,6 +3590,7 @@ mod tests {
     /// 一条测试来源：只关心 kind / target / multiline 时用它（不带 filters / exclude）。
     fn source(kind: &str, target: &str, multiline: &str) -> WorkSpecSource {
         WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: kind.to_string(),
             target: target.to_string(),
@@ -3310,6 +3605,7 @@ mod tests {
     /// 一条容器来源（`FileGlob` + 给定过滤器）。
     fn container_source(target: &str, filters: ContainerFilters) -> WorkSpecSource {
         WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             filters,
             ..source("FileGlob", target, "none")
@@ -3754,6 +4050,7 @@ mod tests {
                     rule_ref: "agent_uplink".to_string(),
                     requires_privilege: "none".to_string(),
                     sources: vec![WorkSpecSource {
+                        file_metrics: None,
                         event_filter: None,
                         kind: "MetricInterval".to_string(),
                         target: "15s".to_string(),
@@ -3772,6 +4069,7 @@ mod tests {
                     requires_privilege: "none".to_string(),
                     sources: vec![
                         WorkSpecSource {
+                            file_metrics: None,
                             event_filter: None,
                             kind: "Exporter".to_string(),
                             target: "praudit(/var/audit)".to_string(),
@@ -3782,6 +4080,7 @@ mod tests {
                             drop_if_contains: Vec::new(),
                         },
                         WorkSpecSource {
+                            file_metrics: None,
                             event_filter: None,
                             kind: "FileGlob".to_string(),
                             // 显式单路径：单文件采集走 `startup_position` / 检查点的单文件语义。
@@ -3827,6 +4126,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "root".to_string(),
             sources: vec![WorkSpecSource {
+                file_metrics: None,
                 event_filter: None,
                 kind: "FileGlob".to_string(),
                 target: "/var/log/containers/*.log".to_string(),
@@ -3851,6 +4151,7 @@ mod tests {
     #[test]
     fn exclude_globs_round_trip_and_stay_out_of_the_wire_when_empty() {
         let mut source = WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
@@ -3883,6 +4184,7 @@ mod tests {
     #[test]
     fn container_filters_round_trip_and_stay_out_of_the_wire_when_empty() {
         let mut source = WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
@@ -3925,6 +4227,7 @@ mod tests {
         // 策展/页面可能显式写一个空对象（`filters = {}`）：它仍然等于“不过滤”，
         // 不能在线上多出一个键 —— 旧 agent 是 `deny_unknown_fields` 的。
         let source = WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: "FileGlob".to_string(),
             target: "/var/log/containers/*.log".to_string(),
@@ -4089,6 +4392,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: String::new(),
             sources: vec![WorkSpecSource {
+                file_metrics: None,
                 event_filter: None,
                 kind: "MetricInterval".to_string(),
                 target: target.to_string(),
@@ -4787,6 +5091,7 @@ mod tests {
             rule_ref: "agent_uplink".to_string(),
             requires_privilege: "none".to_string(),
             sources: vec![WorkSpecSource {
+                file_metrics: None,
                 event_filter: None,
                 kind: CollectionSourceKind::PostgresInstance.as_str().to_string(),
                 target: AUTO_TARGET.to_string(),
@@ -4977,6 +5282,7 @@ mod tests {
     fn v2_file_glob_round_trips_all_parameters() {
         let v1 = WorkSpec {
             units: vec![unit_with_source(WorkSpecSource {
+                file_metrics: None,
                 event_filter: None,
                 kind: "FileGlob".to_string(),
                 target: "/var/log/containers/*.log".to_string(),
@@ -5153,6 +5459,16 @@ mod tests {
             },
             WorkSpecSourceV2::SysmonFlow {
                 target: "Microsoft-Windows-Sysmon/Operational".to_string(),
+            },
+            WorkSpecSourceV2::FileMetrics {
+                path: "/var/lib/wparse/monitor.jsonl".to_string(),
+                interval: "15s".to_string(),
+                format: "jsonl".to_string(),
+                name_field: "__name__".to_string(),
+                value_field: "values".to_string(),
+                timestamp_field: Some("ts".to_string()),
+                label_fields: vec!["sink_group".to_string()],
+                startup_position: "tail".to_string(),
             },
         ];
         assert_eq!(v2_variants.len(), CollectionSourceKind::ALL.len());

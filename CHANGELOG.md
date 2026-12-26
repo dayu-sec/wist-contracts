@@ -3,6 +3,23 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.24.3] - 2026-12-26
+
+### 新增
+
+- 暴露面扩展事实 `wist.extfact.exposure/v1`（`ExposureExtendedFact`）：`exposure` 调查完成时
+  由 agentd 产出，供 Atlas 入库并在主机拓扑展示。载荷：`observed_at` / `command_id` / `topic=exposure` /
+  `host { host_name, machine_id? }`、`network_exposure_level?`（0..=3）、`threat_level`（与等级声明
+  映射一致：`0→high` / `1→medium` / `2→low` / `3→none` / 未设置 `unknown`）、
+  `listeners[]`（完整监听集合：`proto/address/port/bind_scope/uid?/pids?/process_names?`）、
+  `reachability[]`（vantage 逐端口实测：`outcome` + `observed_source_ip?` + `egress_attribution?` +
+  `binding_outcome?`/`binding_port?`）。闭集与 `validate()` 同上；样本：
+  `fixtures/extended-fact/exposure-v1.json`。
+- 调查题面注册表新增 `weak-passwords`（弱口令，Linux / root）：节 `weak-passwords.accounts` /
+  `weak-passwords.dictionary` / `weak-passwords.scan`，参数 `limit` / `max_seconds`，
+  `platforms=["linux"]`、`privilege=RequiredRoot`、`sensitivity=secret_metadata`、
+  `report_schema=wist.investigation.weak-passwords/v1`。
+
 ## [0.24.2] - 2026-12-23
 
 ### 修复

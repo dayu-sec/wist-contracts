@@ -242,8 +242,22 @@ const LOGINS_PARAMS: &[InvestigationParamSpec] = &[
     },
 ];
 
+/// `weak-passwords`：只开放行数与时长预算；字典由 agentd 向网关拉取（不随命令下发）。
+const WEAK_PASSWORDS_PARAMS: &[InvestigationParamSpec] = &[
+    InvestigationParamSpec {
+        name: "limit",
+        kind: InvestigationParamKind::Integer,
+        required: false,
+    },
+    InvestigationParamSpec {
+        name: "max_seconds",
+        kind: InvestigationParamKind::Integer,
+        required: false,
+    },
+];
+
 /// 调查通道的题面闭集（唯一真源）。只增不改名；语义变了就新开 id。
-const INVESTIGATION_TOPICS_ARRAY: [InvestigationTopicSpec; 7] = [
+const INVESTIGATION_TOPICS_ARRAY: [InvestigationTopicSpec; 8] = [
     InvestigationTopicSpec {
         id: "disk",
         title: "磁盘与文件",
@@ -428,6 +442,30 @@ const INVESTIGATION_TOPICS_ARRAY: [InvestigationTopicSpec; 7] = [
             max_depth: 1,
         },
     },
+    InvestigationTopicSpec {
+        id: "weak-passwords",
+        title: "弱口令",
+        summary: "用随知识库下发的弱口令字典核对本机账号口令（仅本机比对，不回传哈希/明文）",
+        kind: InvestigationTopicKind::EvidenceTable,
+        execution_shape: InvestigationExecutionShape::OneShot,
+        side_effect: InvestigationSideEffect::None,
+        platforms: &["linux"],
+        privilege: InvestigationPrivilege::RequiredRoot,
+        judgement_mode: InvestigationJudgementMode::Judged,
+        sensitivity: InvestigationSensitivity::SecretMetadata,
+        report_schema: "wist.investigation.weak-passwords/v1",
+        sections: &[
+            "weak-passwords.accounts",
+            "weak-passwords.dictionary",
+            "weak-passwords.scan",
+        ],
+        params: WEAK_PASSWORDS_PARAMS,
+        budget: InvestigationBudgetSpec {
+            max_entries: 100_000,
+            max_seconds: INVESTIGATION_MAX_SECONDS,
+            max_depth: 1,
+        },
+    },
 ];
 
 const fn collect_topic_ids<const N: usize>(
@@ -442,7 +480,7 @@ const fn collect_topic_ids<const N: usize>(
     ids
 }
 
-const INVESTIGATION_TOPIC_IDS_ARRAY: [&str; 7] = collect_topic_ids(&INVESTIGATION_TOPICS_ARRAY);
+const INVESTIGATION_TOPIC_IDS_ARRAY: [&str; 8] = collect_topic_ids(&INVESTIGATION_TOPICS_ARRAY);
 
 /// 调查通道的题面元数据（唯一定义源）。
 pub const INVESTIGATION_TOPICS: &[InvestigationTopicSpec] = &INVESTIGATION_TOPICS_ARRAY;
@@ -657,7 +695,8 @@ mod tests {
                 "persistence",
                 "exposure",
                 "logins",
-                "telemetry-health"
+                "telemetry-health",
+                "weak-passwords"
             ]
         );
         assert_eq!(
@@ -805,6 +844,13 @@ mod tests {
         assert!(err.contains("source") && err.contains("disk"), "{err}");
         let err = validate_investigation_params("load", ["top"]).expect_err("load/top");
         assert!(err.contains("top") && err.contains("load"), "{err}");
+        assert!(validate_investigation_params("weak-passwords", ["limit", "max_seconds"]).is_ok());
+        let err = validate_investigation_params("weak-passwords", ["source"])
+            .expect_err("weak-passwords/source");
+        assert!(
+            err.contains("source") && err.contains("weak-passwords"),
+            "{err}"
+        );
         assert!(validate_investigation_params("memory", []).is_err());
     }
 

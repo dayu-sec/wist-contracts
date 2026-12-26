@@ -1,18 +1,20 @@
 //! 扩展事实（ExtendedFact）：调查任务产出的结构化资产事实。
 //!
-//! 设计见 `wist-design/doc/design/center/investigation-surfaces.md` §8。
-//! 首期只定义进程扩展事实 `wist.extfact.process/v1`：
+//! 设计见 `wist-design/doc/design/center/investigation-surfaces.md` §8，
+//! 暴露面见 `exposure-reachability-lighthouse.md` §14。
+//! 目前包含两类：
+//! * 进程扩展事实 `wist.extfact.process/v1`（`process` 调查题）；
+//! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可达性）。
 //!
-//! * **产出方**：agentd 调查任务完成时（专门的 `process` 调查题），与调查报告
-//!   （`IVSREP` → evidence）分开；调查报告不因扩展事实改变。
-//! * **消费方**：数据面路由 → Atlas 合并进进程视图（enrich），不参与 discovery 的
+//! * **产出方**：agentd 调查任务完成时，与调查报告（`IVSREP` → evidence）分开；
+//!   调查报告不因扩展事实改变。
+//! * **消费方**：数据面路由 → Atlas 合并进资产视图（enrich），不参与 discovery 的
 //!   presence / `stale_at` 清扫。
-//! * **不是 discovery**：仅承载调查拿得到的结构化字段；`process.list` 的
-//!   `state` / `rss` 属于遥测链路，`command_line` 留在调查报告/按需调查通道。
+//! * **不是 discovery**：仅承载调查拿得到的结构化字段。
 //!
-//! `schema` 是**版本闸门**：加字段 = 升 `wist.extfact.process/vN`，不悄悄改 v1。
+//! `schema` 是**版本闸门**：加字段 = 升 `wist.extfact.<topic>/vN`，不悄悄改 v1。
 //! `#[serde(deny_unknown_fields)]` 是故意的：多一个键要么拼错，要么没升版本就加字段，
-//! 消费端应当场拒绝而不是继续读（与 [`crate::host_flow`] 同一条纪律）。
+//! 消费端应当场拒绍而不是继续读（与 [`crate::host_flow`] 同一条纪律）。
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,61 @@ pub const EXTFACT_PROCESS_SCHEMA_V1: &str = "wist.extfact.process/v1";
 
 /// 调查题 id：与 `InvestigationSurface` 的 `process` 面同名。
 pub const TOPIC_PROCESS: &str = "process";
+
+/// 暴露面扩展事实 v1 版本闸门。
+pub const EXTFACT_EXPOSURE_SCHEMA_V1: &str = "wist.extfact.exposure/v1";
+
+/// 调查题 id：与 `InvestigationSurface` 的 `exposure` 面同名。
+pub const TOPIC_EXPOSURE: &str = "exposure";
+
+/// 威胁等级闭集（与调查报告 `threat_level` / 网关声明映射同口径）。
+pub const THREAT_LEVEL_HIGH: &str = "high";
+pub const THREAT_LEVEL_MEDIUM: &str = "medium";
+pub const THREAT_LEVEL_LOW: &str = "low";
+pub const THREAT_LEVEL_NONE: &str = "none";
+pub const THREAT_LEVEL_UNKNOWN: &str = "unknown";
+pub const THREAT_LEVELS: &[&str] = &[
+    THREAT_LEVEL_HIGH,
+    THREAT_LEVEL_MEDIUM,
+    THREAT_LEVEL_LOW,
+    THREAT_LEVEL_NONE,
+    THREAT_LEVEL_UNKNOWN,
+];
+
+/// 网关声明的网络暴露等级 → 威胁等级（声明映射，不是实测危险判定）。
+pub fn network_exposure_threat_level(level: Option<u8>) -> &'static str {
+    match level {
+        Some(0) => THREAT_LEVEL_HIGH,
+        Some(1) => THREAT_LEVEL_MEDIUM,
+        Some(2) => THREAT_LEVEL_LOW,
+        Some(3) => THREAT_LEVEL_NONE,
+        _ => THREAT_LEVEL_UNKNOWN,
+    }
+}
+
+/// 监听 `bind_scope` 闭集。
+pub const BIND_SCOPES: &[&str] = &["all", "specific", "loopback"];
+
+/// 可达性测量结果闭集。
+pub const REACHABILITY_OUTCOMES: &[&str] =
+    &["reachable", "refused", "timeout", "unreachable", "unknown"];
+
+/// 出口归属判定闭集（与 `classify_attribution` 同口径）。
+pub const EGRESS_ATTRIBUTIONS: &[&str] = &[
+    "direct_interface",
+    "verified_path",
+    "reachable_but_unauthenticated",
+    "egress_only",
+];
+
+/// 路径绑定结果闭集。
+pub const BINDING_OUTCOMES: &[&str] = &[
+    "verified",
+    "unauthenticated",
+    "unreachable",
+    "timeout",
+    "unsupported",
+];
 
 /// Unix 账号：`account.id` 是十进制 uid，`name` 是 `/etc/passwd` 等查到的用户名。
 pub const ACCOUNT_KIND_UNIX_UID: &str = "unix-uid";
@@ -148,6 +205,185 @@ pub struct ExtendedFactAccount {
     /// 用户名 / 域账号名；查不到时省略（不编造）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// 一份暴露面扩展事实（`exposure` 调查任务完成时的产物）。
+///
+/// 与 `ProcessExtendedFact` 同一通道：` DSNAP: ` 信封 `schema=atlas.in.extfact.v1`，
+/// 正文为 `wist.extfact.exposure/v1`；Atlas 按 host 独立存储并与主机视图合并。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureExtendedFact {
+    /// 固定 `wist.extfact.exposure/v1`（见 [`EXTFACT_EXPOSURE_SCHEMA_V1`]）。
+    pub schema: String,
+    /// 调查观测时刻（RFC3339，UTC）。Atlas 按它做新旧判定。
+    pub observed_at: String,
+    /// 触发本次调查的命令 id：用于回溯 evidence 里的调查报告原文。
+    pub command_id: String,
+    /// 产出这份扩展事实的调查题 id（[`TOPIC_EXPOSURE`]）。
+    pub topic: String,
+    /// 主机定位：Atlas 用它找对应主机（优先 `machine_id`，退回 `host_name`）。
+    pub host: ExtendedFactHost,
+    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未设置时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_exposure_level: Option<u8>,
+    /// 声明映射的威胁等级（[`THREAT_LEVELS`]）；未设置/未测时为 `unknown`。
+    pub threat_level: String,
+    /// 主机暴露：本机监听列表（本次扫描的完整集合，不受报告 `rows` 截断影响）。
+    pub listeners: Vec<ExposureListenerFact>,
+    /// 网络暴露：灯塔 vantage 逐端口回连实测结果；未执行/失败时为空。
+    pub reachability: Vec<ExposureReachabilityFact>,
+}
+
+impl ExposureExtendedFact {
+    /// 版本闸门与闭集校验（schema / topic / 必填非空 / 等级与威胁映射一致）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V1 {
+            return Err(format!(
+                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V1}，实际是 {:?}",
+                self.schema
+            ));
+        }
+        if self.topic != TOPIC_EXPOSURE {
+            return Err(format!(
+                "topic 必须是 {TOPIC_EXPOSURE}，实际是 {:?}",
+                self.topic
+            ));
+        }
+        for (field, value) in [
+            ("observed_at", &self.observed_at),
+            ("command_id", &self.command_id),
+            ("host.host_name", &self.host.host_name),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{field} 不能为空"));
+            }
+        }
+        if let Some(level) = self.network_exposure_level
+            && level > 3
+        {
+            return Err(format!(
+                "network_exposure_level 必须是 0..=3，实际是 {level}"
+            ));
+        }
+        if !THREAT_LEVELS.contains(&self.threat_level.as_str()) {
+            return Err(format!("threat_level 未知: {:?}", self.threat_level));
+        }
+        let expected_threat = network_exposure_threat_level(self.network_exposure_level);
+        if self.threat_level != expected_threat {
+            return Err(format!(
+                "threat_level {:?} 与 network_exposure_level {:?} 不一致（应为 {expected_threat:?}）",
+                self.threat_level, self.network_exposure_level
+            ));
+        }
+        for (index, listener) in self.listeners.iter().enumerate() {
+            if listener.proto.trim().is_empty() {
+                return Err(format!("listeners[{index}].proto 不能为空"));
+            }
+            if listener.address.trim().is_empty() {
+                return Err(format!("listeners[{index}].address 不能为空"));
+            }
+            if listener.port == 0 {
+                return Err(format!("listeners[{index}].port 必须大于 0"));
+            }
+            if !BIND_SCOPES.contains(&listener.bind_scope.as_str()) {
+                return Err(format!(
+                    "listeners[{index}].bind_scope 未知: {:?}",
+                    listener.bind_scope
+                ));
+            }
+        }
+        for (index, reachability) in self.reachability.iter().enumerate() {
+            if reachability.vantage_id.trim().is_empty() {
+                return Err(format!("reachability[{index}].vantage_id 不能为空"));
+            }
+            if reachability.proto.trim().is_empty() {
+                return Err(format!("reachability[{index}].proto 不能为空"));
+            }
+            if reachability.family.trim().is_empty() {
+                return Err(format!("reachability[{index}].family 不能为空"));
+            }
+            if reachability.port == 0 {
+                return Err(format!("reachability[{index}].port 必须大于 0"));
+            }
+            if !REACHABILITY_OUTCOMES.contains(&reachability.outcome.as_str()) {
+                return Err(format!(
+                    "reachability[{index}].outcome 未知: {:?}",
+                    reachability.outcome
+                ));
+            }
+            if let Some(attribution) = reachability.egress_attribution.as_deref()
+                && !EGRESS_ATTRIBUTIONS.contains(&attribution)
+            {
+                return Err(format!(
+                    "reachability[{index}].egress_attribution 未知: {attribution:?}"
+                ));
+            }
+            if let Some(binding) = reachability.binding_outcome.as_deref()
+                && !BINDING_OUTCOMES.contains(&binding)
+            {
+                return Err(format!(
+                    "reachability[{index}].binding_outcome 未知: {binding:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 主机暴露的一条监听事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureListenerFact {
+    /// `tcp` / `tcp6` / `udp` / `udp6`（平台原生协议名）。
+    pub proto: String,
+    /// 绑定地址（`0.0.0.0` / `::` / 具体 IP）。
+    pub address: String,
+    pub port: u16,
+    /// `all` / `specific` / `loopback`。
+    pub bind_scope: String,
+    /// Unix uid（Windows / 读不到属主时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// 关联进程 pid（已知时列出）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pids: Vec<u32>,
+    /// 关联进程名（已知时列出）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_names: Vec<String>,
+}
+
+/// 网络暴露的一条可达性实测事实（vantage × 协议/地址族/端口）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureReachabilityFact {
+    /// 灯塔 vantage 标识（`internet` / `internal-<gateway_id>`）。
+    pub vantage_id: String,
+    /// `internet` / `internal`（灯塔 kind）；旧单灯塔形态可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    /// 灯塔节点 id；旧单灯塔形态可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    /// 被测协议（v1 固定 `tcp`）。
+    pub proto: String,
+    /// 地址族（v1 固定 `v4`）。
+    pub family: String,
+    pub port: u16,
+    /// `reachable` / `refused` / `timeout` / `unreachable` / `unknown`。
+    pub outcome: String,
+    /// 灯塔观测到的认证会话源 IP。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+    /// 出口归属判定（见 [`EGRESS_ATTRIBUTIONS`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_attribution: Option<String>,
+    /// 路径绑定结果（见 [`BINDING_OUTCOMES`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_outcome: Option<String>,
+    /// 路径绑定验证端口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_port: Option<u16>,
 }
 
 #[cfg(test)]
@@ -478,5 +714,160 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn minimal_exposure_wire_json() -> serde_json::Value {
+        serde_json::json!({
+            "schema": EXTFACT_EXPOSURE_SCHEMA_V1,
+            "observed_at": "2026-12-26T06:13:37Z",
+            "command_id": "cmd-exposure-1",
+            "topic": TOPIC_EXPOSURE,
+            "host": { "host_name": "node-02" },
+            "threat_level": THREAT_LEVEL_UNKNOWN,
+            "listeners": [],
+            "reachability": []
+        })
+    }
+
+    /// 暴露面扩展事实：可选键省略 + 完整样本 roundtrip + 未知键拒绝。
+    #[test]
+    fn exposure_wire_field_sets_are_exact_and_validate() {
+        let minimal = minimal_exposure_wire_json();
+        let fact: ExposureExtendedFact = serde_json::from_value(minimal.clone()).expect("decode");
+        fact.validate().expect("minimal valid");
+        let encoded = serde_json::to_value(&fact).expect("encode");
+        let keys: BTreeSet<&str> = encoded
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "schema",
+                "observed_at",
+                "command_id",
+                "topic",
+                "host",
+                "threat_level",
+                "listeners",
+                "reachability"
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        );
+        assert!(
+            encoded.get("network_exposure_level").is_none(),
+            "未配置等级时省略字段"
+        );
+
+        let full: ExposureExtendedFact =
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v1.json"))
+                .expect("full fixture");
+        full.validate().expect("full fixture valid");
+        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V1);
+        assert_eq!(full.topic, TOPIC_EXPOSURE);
+        assert_eq!(full.network_exposure_level, Some(1));
+        assert_eq!(full.threat_level, THREAT_LEVEL_MEDIUM);
+        assert_eq!(full.listeners.len(), 2);
+        assert_eq!(full.reachability.len(), 2);
+        let back: ExposureExtendedFact =
+            serde_json::from_value(serde_json::to_value(&full).expect("encode full"))
+                .expect("roundtrip");
+        assert_eq!(back, full);
+
+        // 未知键必须在三个层级都被拒。
+        let mut top = minimal.clone();
+        top.as_object_mut()
+            .expect("object")
+            .insert("extra".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(top).is_err(),
+            "top-level unknown key"
+        );
+        let mut listener = minimal.clone();
+        listener["listeners"] = serde_json::json!([{
+            "proto": "tcp", "address": "0.0.0.0", "port": 443,
+            "bind_scope": "all", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(listener).is_err(),
+            "listener unknown key"
+        );
+        let mut reachability = minimal;
+        reachability["reachability"] = serde_json::json!([{
+            "vantage_id": "internet", "proto": "tcp", "family": "v4",
+            "port": 443, "outcome": "reachable", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(reachability).is_err(),
+            "reachability unknown key"
+        );
+    }
+
+    #[test]
+    fn exposure_validate_rejects_out_of_domain_values() {
+        let base: ExposureExtendedFact =
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v1.json"))
+                .expect("fixture");
+
+        type Mutation = (&'static str, Box<dyn Fn(&mut ExposureExtendedFact)>);
+        let cases: Vec<Mutation> = vec![
+            (
+                "schema",
+                Box::new(|f| f.schema = "wist.extfact.exposure/v2".into()),
+            ),
+            ("topic", Box::new(|f| f.topic = "process".into())),
+            ("empty command_id", Box::new(|f| f.command_id.clear())),
+            ("empty host", Box::new(|f| f.host.host_name.clear())),
+            (
+                "level > 3",
+                Box::new(|f| f.network_exposure_level = Some(4)),
+            ),
+            (
+                "threat mapping mismatch",
+                Box::new(|f| f.threat_level = THREAT_LEVEL_HIGH.into()),
+            ),
+            (
+                "unknown threat",
+                Box::new(|f| {
+                    f.network_exposure_level = None;
+                    f.threat_level = "severe".into();
+                }),
+            ),
+            (
+                "bad bind_scope",
+                Box::new(|f| f.listeners[0].bind_scope = "any".into()),
+            ),
+            ("zero listener port", Box::new(|f| f.listeners[0].port = 0)),
+            (
+                "bad outcome",
+                Box::new(|f| f.reachability[0].outcome = "open".into()),
+            ),
+            (
+                "bad attribution",
+                Box::new(|f| f.reachability[0].egress_attribution = Some("nat".into())),
+            ),
+            (
+                "bad binding",
+                Box::new(|f| f.reachability[0].binding_outcome = Some("weird".into())),
+            ),
+            (
+                "empty vantage",
+                Box::new(|f| f.reachability[0].vantage_id.clear()),
+            ),
+        ];
+        for (name, mutate) in cases {
+            let mut fact = base.clone();
+            mutate(&mut fact);
+            assert!(fact.validate().is_err(), "{name} must be rejected");
+        }
+        // 未配置等级 → threat 必须是 unknown；不能只写 high。
+        let mut unset = base;
+        unset.network_exposure_level = None;
+        assert!(unset.validate().is_err());
+        unset.threat_level = THREAT_LEVEL_UNKNOWN.into();
+        unset.validate().expect("unset + unknown is valid");
     }
 }
