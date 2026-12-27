@@ -24,8 +24,11 @@ pub const EXTFACT_PROCESS_SCHEMA_V1: &str = "wist.extfact.process/v1";
 /// 调查题 id：与 `InvestigationSurface` 的 `process` 面同名。
 pub const TOPIC_PROCESS: &str = "process";
 
-/// 暴露面扩展事实 v1 版本闸门。
+/// 暴露面扩展事实 v1 版本闸门（旧版；保留供消费方兼容解析）。
 pub const EXTFACT_EXPOSURE_SCHEMA_V1: &str = "wist.extfact.exposure/v1";
+
+/// 暴露面扩展事实 v2 版本闸门（新增灯塔侧网段、方向结论与逐灯塔方向事实）。
+pub const EXTFACT_EXPOSURE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
 
 /// 调查题 id：与 `InvestigationSurface` 的 `exposure` 面同名。
 pub const TOPIC_EXPOSURE: &str = "exposure";
@@ -79,6 +82,46 @@ pub const BINDING_OUTCOMES: &[&str] = &[
     "unreachable",
     "timeout",
     "unsupported",
+];
+
+/// 与灯塔所在网络的方向结论闭集（`exposure.reachability` 报告首行的稳定 token）。
+pub const DIRECTION_BIDIRECTIONAL: &str = "bidirectional";
+pub const DIRECTION_OUTBOUND_ONLY: &str = "outbound_only";
+pub const DIRECTION_OUTBOUND_PARTIAL_INBOUND: &str = "outbound_partial_inbound";
+pub const DIRECTION_OUTBOUND_INBOUND_UNCONFIRMED: &str = "outbound_inbound_unconfirmed";
+pub const DIRECTION_OUTBOUND_INBOUND_UNMEASURED: &str = "outbound_inbound_unmeasured";
+pub const DIRECTION_OUTBOUND_BLOCKED: &str = "outbound_blocked";
+pub const DIRECTION_OUTBOUND_TLS_FAILED: &str = "outbound_tls_failed";
+pub const DIRECTION_UNKNOWN: &str = "unknown";
+pub const DIRECTION_VERDICTS: &[&str] = &[
+    DIRECTION_BIDIRECTIONAL,
+    DIRECTION_OUTBOUND_ONLY,
+    DIRECTION_OUTBOUND_PARTIAL_INBOUND,
+    DIRECTION_OUTBOUND_INBOUND_UNCONFIRMED,
+    DIRECTION_OUTBOUND_INBOUND_UNMEASURED,
+    DIRECTION_OUTBOUND_BLOCKED,
+    DIRECTION_OUTBOUND_TLS_FAILED,
+    DIRECTION_UNKNOWN,
+];
+
+/// 灯塔认领失败分类闭集（与报告 detail 的 `class=` 同口径）。
+pub const FAILURE_CLASS_CONFIG: &str = "config";
+pub const FAILURE_CLASS_DNS: &str = "dns";
+pub const FAILURE_CLASS_CONNECT: &str = "connect";
+pub const FAILURE_CLASS_TIMEOUT: &str = "timeout";
+pub const FAILURE_CLASS_TLS: &str = "tls";
+pub const FAILURE_CLASS_HTTP_REJECTED: &str = "http_rejected";
+pub const FAILURE_CLASS_RESPONSE: &str = "response";
+pub const FAILURE_CLASS_OTHER: &str = "other";
+pub const FAILURE_CLASSES: &[&str] = &[
+    FAILURE_CLASS_CONFIG,
+    FAILURE_CLASS_DNS,
+    FAILURE_CLASS_CONNECT,
+    FAILURE_CLASS_TIMEOUT,
+    FAILURE_CLASS_TLS,
+    FAILURE_CLASS_HTTP_REJECTED,
+    FAILURE_CLASS_RESPONSE,
+    FAILURE_CLASS_OTHER,
 ];
 
 /// Unix 账号：`account.id` 是十进制 uid，`name` 是 `/etc/passwd` 等查到的用户名。
@@ -216,7 +259,7 @@ pub struct ExtendedFactAccount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureExtendedFact {
-    /// 固定 `wist.extfact.exposure/v1`（见 [`EXTFACT_EXPOSURE_SCHEMA_V1`]）。
+    /// 固定 `wist.extfact.exposure/v2`（见 [`EXTFACT_EXPOSURE_SCHEMA_V2`]）。
     pub schema: String,
     /// 调查观测时刻（RFC3339，UTC）。Atlas 按它做新旧判定。
     pub observed_at: String,
@@ -235,14 +278,17 @@ pub struct ExposureExtendedFact {
     pub listeners: Vec<ExposureListenerFact>,
     /// 网络暴露：灯塔 vantage 逐端口回连实测结果；未执行/失败时为空。
     pub reachability: Vec<ExposureReachabilityFact>,
+    /// 逐灯塔的方向结论（含认领失败/无可测目标等无逐端口行的灯塔）；空时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
 }
 
 impl ExposureExtendedFact {
     /// 版本闸门与闭集校验（schema / topic / 必填非空 / 等级与威胁映射一致）。
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V1 {
+        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V2 {
             return Err(format!(
-                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V1}，实际是 {:?}",
+                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V2}，实际是 {:?}",
                 self.schema
             ));
         }
@@ -328,6 +374,57 @@ impl ExposureExtendedFact {
                     "reachability[{index}].binding_outcome 未知: {binding:?}"
                 ));
             }
+            if let Some(network) = reachability.vantage_network.as_deref()
+                && network.trim().is_empty()
+            {
+                return Err(format!("reachability[{index}].vantage_network 不能为空"));
+            }
+            if let Some(direction) = reachability.direction.as_deref()
+                && !DIRECTION_VERDICTS.contains(&direction)
+            {
+                return Err(format!(
+                    "reachability[{index}].direction 未知: {direction:?}"
+                ));
+            }
+        }
+        for (index, direction) in self.reachability_directions.iter().enumerate() {
+            if direction.vantage_id.trim().is_empty() {
+                return Err(format!(
+                    "reachability_directions[{index}].vantage_id 不能为空"
+                ));
+            }
+            if !DIRECTION_VERDICTS.contains(&direction.direction.as_str()) {
+                return Err(format!(
+                    "reachability_directions[{index}].direction 未知: {:?}",
+                    direction.direction
+                ));
+            }
+            if let Some(network) = direction.vantage_network.as_deref()
+                && network.trim().is_empty()
+            {
+                return Err(format!(
+                    "reachability_directions[{index}].vantage_network 不能为空"
+                ));
+            }
+            if let Some(binding) = direction.binding_outcome.as_deref()
+                && !BINDING_OUTCOMES.contains(&binding)
+            {
+                return Err(format!(
+                    "reachability_directions[{index}].binding_outcome 未知: {binding:?}"
+                ));
+            }
+            if direction.binding_port == Some(0) {
+                return Err(format!(
+                    "reachability_directions[{index}].binding_port 必须大于 0"
+                ));
+            }
+            if let Some(failure_class) = direction.failure_class.as_deref()
+                && !FAILURE_CLASSES.contains(&failure_class)
+            {
+                return Err(format!(
+                    "reachability_directions[{index}].failure_class 未知: {failure_class:?}"
+                ));
+            }
         }
         Ok(())
     }
@@ -386,6 +483,36 @@ pub struct ExposureReachabilityFact {
     /// 路径绑定验证端口。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_port: Option<u16>,
+    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；灯塔未上报时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    /// 与灯塔所在网络的方向结论稳定 token（见 [`DIRECTION_VERDICTS`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+/// 逐灯塔的方向结论（包括认领失败 / 无目标等没有逐端口实测行的灯塔）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureReachabilityDirectionFact {
+    pub vantage_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    /// 方向结论 token（见 [`DIRECTION_VERDICTS`]）。
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_port: Option<u16>,
+    /// 认领失败分类（见 [`FAILURE_CLASSES`]）；认领成功时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
 }
 
 #[cfg(test)]
@@ -720,7 +847,7 @@ mod tests {
 
     fn minimal_exposure_wire_json() -> serde_json::Value {
         serde_json::json!({
-            "schema": EXTFACT_EXPOSURE_SCHEMA_V1,
+            "schema": EXTFACT_EXPOSURE_SCHEMA_V2,
             "observed_at": "2026-12-26T06:13:37Z",
             "command_id": "cmd-exposure-1",
             "topic": TOPIC_EXPOSURE,
@@ -765,19 +892,61 @@ mod tests {
         );
 
         let full: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v1.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
                 .expect("full fixture");
         full.validate().expect("full fixture valid");
-        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V1);
+        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V2);
         assert_eq!(full.topic, TOPIC_EXPOSURE);
         assert_eq!(full.network_exposure_level, Some(1));
         assert_eq!(full.threat_level, THREAT_LEVEL_MEDIUM);
         assert_eq!(full.listeners.len(), 2);
         assert_eq!(full.reachability.len(), 2);
+        assert_eq!(
+            full.reachability[0].vantage_network.as_deref(),
+            Some("10.168.0.0/24")
+        );
+        assert_eq!(
+            full.reachability[0].direction.as_deref(),
+            Some(DIRECTION_BIDIRECTIONAL)
+        );
+        assert_eq!(full.reachability_directions.len(), 3);
+        assert_eq!(
+            full.reachability_directions[2].direction,
+            DIRECTION_OUTBOUND_BLOCKED
+        );
+        assert_eq!(
+            full.reachability_directions[2].failure_class.as_deref(),
+            Some(FAILURE_CLASS_TIMEOUT)
+        );
         let back: ExposureExtendedFact =
             serde_json::from_value(serde_json::to_value(&full).expect("encode full"))
                 .expect("roundtrip");
         assert_eq!(back, full);
+
+        // 方向闭集与失败分类字面量是跨仓 wire 词表，不能静默漂移。
+        assert!(
+            DIRECTION_VERDICTS.contains(&DIRECTION_BIDIRECTIONAL)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_ONLY)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_PARTIAL_INBOUND)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_INBOUND_UNCONFIRMED)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_INBOUND_UNMEASURED)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_BLOCKED)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_OUTBOUND_TLS_FAILED)
+                && DIRECTION_VERDICTS.contains(&DIRECTION_UNKNOWN)
+        );
+        assert_eq!(DIRECTION_VERDICTS.len(), 8);
+        for failure in [
+            FAILURE_CLASS_CONFIG,
+            FAILURE_CLASS_DNS,
+            FAILURE_CLASS_CONNECT,
+            FAILURE_CLASS_TIMEOUT,
+            FAILURE_CLASS_TLS,
+            FAILURE_CLASS_HTTP_REJECTED,
+            FAILURE_CLASS_RESPONSE,
+            FAILURE_CLASS_OTHER,
+        ] {
+            assert!(FAILURE_CLASSES.contains(&failure), "{failure}");
+        }
 
         // 未知键必须在三个层级都被拒。
         let mut top = minimal.clone();
@@ -797,7 +966,7 @@ mod tests {
             serde_json::from_value::<ExposureExtendedFact>(listener).is_err(),
             "listener unknown key"
         );
-        let mut reachability = minimal;
+        let mut reachability = minimal.clone();
         reachability["reachability"] = serde_json::json!([{
             "vantage_id": "internet", "proto": "tcp", "family": "v4",
             "port": 443, "outcome": "reachable", "extra": true
@@ -805,6 +974,14 @@ mod tests {
         assert!(
             serde_json::from_value::<ExposureExtendedFact>(reachability).is_err(),
             "reachability unknown key"
+        );
+        let mut directions = minimal;
+        directions["reachability_directions"] = serde_json::json!([{
+            "vantage_id": "internet", "direction": "outbound_only", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(directions).is_err(),
+            "direction unknown key"
         );
     }
 
@@ -822,14 +999,14 @@ mod tests {
     #[test]
     fn exposure_validate_rejects_out_of_domain_values() {
         let base: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v1.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
                 .expect("fixture");
 
         type Mutation = (&'static str, Box<dyn Fn(&mut ExposureExtendedFact)>);
         let cases: Vec<Mutation> = vec![
             (
                 "schema",
-                Box::new(|f| f.schema = "wist.extfact.exposure/v2".into()),
+                Box::new(|f| f.schema = "wist.extfact.exposure/v3".into()),
             ),
             ("topic", Box::new(|f| f.topic = "process".into())),
             ("empty command_id", Box::new(|f| f.command_id.clear())),
@@ -869,6 +1046,26 @@ mod tests {
             (
                 "empty vantage",
                 Box::new(|f| f.reachability[0].vantage_id.clear()),
+            ),
+            (
+                "bad row direction",
+                Box::new(|f| f.reachability[0].direction = Some("sideways".into())),
+            ),
+            (
+                "blank row vantage network",
+                Box::new(|f| f.reachability[0].vantage_network = Some("   ".into())),
+            ),
+            (
+                "bad direction verdict",
+                Box::new(|f| f.reachability_directions[0].direction = "sideways".into()),
+            ),
+            (
+                "bad direction failure class",
+                Box::new(|f| f.reachability_directions[2].failure_class = Some("weird".into())),
+            ),
+            (
+                "zero direction binding port",
+                Box::new(|f| f.reachability_directions[0].binding_port = Some(0)),
             ),
         ];
         for (name, mutate) in cases {
