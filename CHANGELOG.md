@@ -3,6 +3,15 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.25.0] - 2026-12-28
+
+### 新增
+
+- 暴露面扩展事实升级到 `wist.extfact.exposure/v2`：逐端口实测新增灯塔侧网段
+  `vantage_network` 与方向结论 `direction`；新增逐灯塔 `reachability_directions[]`
+  （含认领失败灯塔的 `failure_class`），在 Atlas 中可直接回答「与哪个网络之间可出/可入」。
+  旧 `v1` 载荷仍由消费方兼容接收。
+
 ## [0.24.5] - 2026-12-27
 
 ### 新增
