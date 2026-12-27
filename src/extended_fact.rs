@@ -45,12 +45,14 @@ pub const THREAT_LEVELS: &[&str] = &[
 ];
 
 /// 网关声明的网络暴露等级 → 威胁等级（声明映射，不是实测危险判定）。
+///
+/// 等级：0 互联网暴露 / 1 办公网暴露 / 2 开发网 / 3 生产网 / 4 机密网。
 pub fn network_exposure_threat_level(level: Option<u8>) -> &'static str {
     match level {
         Some(0) => THREAT_LEVEL_HIGH,
         Some(1) => THREAT_LEVEL_MEDIUM,
-        Some(2) => THREAT_LEVEL_LOW,
-        Some(3) => THREAT_LEVEL_NONE,
+        Some(2) | Some(3) => THREAT_LEVEL_LOW,
+        Some(4) => THREAT_LEVEL_NONE,
         _ => THREAT_LEVEL_UNKNOWN,
     }
 }
@@ -224,7 +226,7 @@ pub struct ExposureExtendedFact {
     pub topic: String,
     /// 主机定位：Atlas 用它找对应主机（优先 `machine_id`，退回 `host_name`）。
     pub host: ExtendedFactHost,
-    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未设置时省略。
+    /// 网关管理面声明的网络暴露等级（0 互联网 / 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网）；未设置时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_exposure_level: Option<u8>,
     /// 声明映射的威胁等级（[`THREAT_LEVELS`]）；未设置/未测时为 `unknown`。
@@ -260,10 +262,10 @@ impl ExposureExtendedFact {
             }
         }
         if let Some(level) = self.network_exposure_level
-            && level > 3
+            && level > 4
         {
             return Err(format!(
-                "network_exposure_level 必须是 0..=3，实际是 {level}"
+                "network_exposure_level 必须是 0..=4，实际是 {level}"
             ));
         }
         if !THREAT_LEVELS.contains(&self.threat_level.as_str()) {
@@ -807,6 +809,17 @@ mod tests {
     }
 
     #[test]
+    fn network_exposure_levels_map_to_declared_threat() {
+        assert_eq!(network_exposure_threat_level(Some(0)), THREAT_LEVEL_HIGH);
+        assert_eq!(network_exposure_threat_level(Some(1)), THREAT_LEVEL_MEDIUM);
+        assert_eq!(network_exposure_threat_level(Some(2)), THREAT_LEVEL_LOW);
+        assert_eq!(network_exposure_threat_level(Some(3)), THREAT_LEVEL_LOW);
+        assert_eq!(network_exposure_threat_level(Some(4)), THREAT_LEVEL_NONE);
+        assert_eq!(network_exposure_threat_level(None), THREAT_LEVEL_UNKNOWN);
+        assert_eq!(network_exposure_threat_level(Some(5)), THREAT_LEVEL_UNKNOWN);
+    }
+
+    #[test]
     fn exposure_validate_rejects_out_of_domain_values() {
         let base: ExposureExtendedFact =
             serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v1.json"))
@@ -822,8 +835,8 @@ mod tests {
             ("empty command_id", Box::new(|f| f.command_id.clear())),
             ("empty host", Box::new(|f| f.host.host_name.clear())),
             (
-                "level > 3",
-                Box::new(|f| f.network_exposure_level = Some(4)),
+                "level > 4",
+                Box::new(|f| f.network_exposure_level = Some(5)),
             ),
             (
                 "threat mapping mismatch",

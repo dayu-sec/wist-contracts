@@ -1,7 +1,19 @@
 # 更新日志
 
-本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
+本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [0.24.5] - 2026-12-27
+
+### 新增
+
+- 暴露面扩展事实 `network_exposure_level` 支持 `0..=4`：新增 `4`（机密网），
+  `network_exposure_threat_level(Some(4))` 映射为 `none`。
+
+### 变更
+
+- 网络暴露等级映射调整：`0→high`、`1→medium`、`2→low`、`3→low`、`4→none`，
+  `ExposureExtendedFact::validate()` 接受 `0..=4`。
 
 ## [0.24.4] - 2026-12-27
 
