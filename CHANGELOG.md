@@ -3,6 +3,34 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.0] - 2026-12-28
+
+### 新增
+
+- 暴露面扩展事实升级到 `wist.extfact.exposure/v3`（`EXTFACT_EXPOSURE_SCHEMA_V3`）：新增可选
+  `external_reachability[]`（`ExposureExternalReachabilityFact`：`vantage_id` / `vantage_kind?` /
+  `lighthouse_id?` / `external_ip` / `family` / `kind` / `sharing?` / `proto` / `port` / `outcome` /
+  `local_port?` / `terminated_at_host` / `local_inbound?` / `port_source` / `scan_state?` /
+  `scan_expires_at?` / `observed_source_ip?`），`validate()` 对 v3 做版本闸门与闭集校验；
+  v1/v2 旧载荷仍可在消费方兼容读取。
+- 外部目标契约类型 `ExternalTarget` / `ExternalTargetResult` / `ExternalTargetScan` /
+  `ExternalPortSource` / `ExternalScanState` / `ExternalTargetOutcome`（`investigation.rs`），
+  及闭集常量 `EXTERNAL_PORT_SOURCES` / `EXTERNAL_SCAN_STATES` / `EXTERNAL_TERMINATED_AT_HOST` /
+  `EXTERNAL_LOCAL_INBOUND_TOKENS`。
+- `ExternalTarget` 新增可选 `port_mappings[]`（仅作本机端口匹配提示）。
+
+## [0.26.0] - 2026-12-28
+
+### 新增
+
+- 客户外部地址快照契约 `wist.external_addresses/v1`（`ExternalAddressSnapshot` /
+  `ExternalAddress` / `ExternalAddressKind` / `AddressSharing` / `ExternalAddressFamily` /
+  `PortMapping` / `PortMappingProto`）与 `parse_external_address_snapshot` 校验（逐条跳过非法条目并返回
+  warning，不因单条坏数据拒绝整份快照）。
+- 外部目标策略 `ExternalTargetPolicy`（`external_target_policy`：`scan_ttl_seconds` /
+  `max_addresses` / `max_ports_per_address` / `max_external_targets` / `port_scan_enabled`），带默认值与
+  serde 缺省回落。
+
 ## [0.25.0] - 2026-12-28
 
 ### 新增
