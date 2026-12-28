@@ -4,7 +4,8 @@
 //! 暴露面见 `exposure-reachability-lighthouse.md` §14。
 //! 目前包含两类：
 //! * 进程扩展事实 `wist.extfact.process/v1`（`process` 调查题）；
-//! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可达性）。
+//! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可达性）；
+//!   当前版本为 v3（新增外部地址可达性 `external_reachability[]`，见 §18.5）。
 //!
 //! * **产出方**：agentd 调查任务完成时，与调查报告（`IVSREP` → evidence）分开；
 //!   调查报告不因扩展事实改变。
@@ -29,6 +30,9 @@ pub const EXTFACT_EXPOSURE_SCHEMA_V1: &str = "wist.extfact.exposure/v1";
 
 /// 暴露面扩展事实 v2 版本闸门（新增灯塔侧网段、方向结论与逐灯塔方向事实）。
 pub const EXTFACT_EXPOSURE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
+
+/// 暴露面扩展事实 v3 版本闸门（新增客户外部地址可达性 `external_reachability`）。
+pub const EXTFACT_EXPOSURE_SCHEMA_V3: &str = "wist.extfact.exposure/v3";
 
 /// 调查题 id：与 `InvestigationSurface` 的 `exposure` 面同名。
 pub const TOPIC_EXPOSURE: &str = "exposure";
@@ -259,7 +263,7 @@ pub struct ExtendedFactAccount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureExtendedFact {
-    /// 固定 `wist.extfact.exposure/v2`（见 [`EXTFACT_EXPOSURE_SCHEMA_V2`]）。
+    /// 固定 `wist.extfact.exposure/v3`（见 [`EXTFACT_EXPOSURE_SCHEMA_V3`]）。
     pub schema: String,
     /// 调查观测时刻（RFC3339，UTC）。Atlas 按它做新旧判定。
     pub observed_at: String,
@@ -281,14 +285,17 @@ pub struct ExposureExtendedFact {
     /// 逐灯塔的方向结论（含认领失败/无可测目标等无逐端口行的灯塔）；空时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
+    /// 外部地址可达性：客户外部 IP 经灯塔实测的结果（v3 新增）；无外部目标时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_reachability: Vec<ExposureExternalReachabilityFact>,
 }
 
 impl ExposureExtendedFact {
     /// 版本闸门与闭集校验（schema / topic / 必填非空 / 等级与威胁映射一致）。
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V2 {
+        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V3 {
             return Err(format!(
-                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V2}，实际是 {:?}",
+                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V3}，实际是 {:?}",
                 self.schema
             ));
         }
@@ -426,8 +433,114 @@ impl ExposureExtendedFact {
                 ));
             }
         }
+        for (index, external) in self.external_reachability.iter().enumerate() {
+            validate_external_reachability_fact(index, external)?;
+        }
         Ok(())
     }
+}
+
+fn validate_external_reachability_fact(
+    index: usize,
+    external: &ExposureExternalReachabilityFact,
+) -> Result<(), String> {
+    use crate::investigation::{
+        ADDRESS_SHARING_VALUES, EXTERNAL_ADDRESS_FAMILIES, EXTERNAL_ADDRESS_KINDS,
+        EXTERNAL_LOCAL_INBOUND_SYN_PREFIX, EXTERNAL_LOCAL_INBOUND_TOKENS, EXTERNAL_PORT_SOURCES,
+        EXTERNAL_SCAN_STATES, EXTERNAL_TERMINATED_AT_HOST,
+    };
+    if external.vantage_id.trim().is_empty() {
+        return Err(format!(
+            "external_reachability[{index}].vantage_id 不能为空"
+        ));
+    }
+    let ip = external.external_ip.trim();
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!(
+            "external_reachability[{index}].external_ip 必须是 IPv4: {:?}",
+            external.external_ip
+        ));
+    }
+    if !EXTERNAL_ADDRESS_FAMILIES.contains(&external.family.as_str()) {
+        return Err(format!(
+            "external_reachability[{index}].family 未知: {:?}",
+            external.family
+        ));
+    }
+    if !EXTERNAL_ADDRESS_KINDS.contains(&external.kind.as_str()) {
+        return Err(format!(
+            "external_reachability[{index}].kind 未知: {:?}",
+            external.kind
+        ));
+    }
+    if let Some(sharing) = external.sharing.as_deref()
+        && !ADDRESS_SHARING_VALUES.contains(&sharing)
+    {
+        return Err(format!(
+            "external_reachability[{index}].sharing 未知: {sharing:?}"
+        ));
+    }
+    if external.proto.trim().is_empty() {
+        return Err(format!("external_reachability[{index}].proto 不能为空"));
+    }
+    if external.port == 0 {
+        return Err(format!("external_reachability[{index}].port 必须大于 0"));
+    }
+    if !REACHABILITY_OUTCOMES.contains(&external.outcome.as_str()) {
+        return Err(format!(
+            "external_reachability[{index}].outcome 未知: {:?}",
+            external.outcome
+        ));
+    }
+    if external.local_port == Some(0) {
+        return Err(format!(
+            "external_reachability[{index}].local_port 必须大于 0"
+        ));
+    }
+    if !EXTERNAL_TERMINATED_AT_HOST.contains(&external.terminated_at_host.as_str()) {
+        return Err(format!(
+            "external_reachability[{index}].terminated_at_host 未知: {:?}",
+            external.terminated_at_host
+        ));
+    }
+    if let Some(local_inbound) = external.local_inbound.as_deref() {
+        let syn_hit = local_inbound
+            .strip_prefix(EXTERNAL_LOCAL_INBOUND_SYN_PREFIX)
+            .is_some_and(|rest| !rest.trim().is_empty());
+        if !syn_hit && !EXTERNAL_LOCAL_INBOUND_TOKENS.contains(&local_inbound) {
+            return Err(format!(
+                "external_reachability[{index}].local_inbound 未知: {local_inbound:?}"
+            ));
+        }
+    }
+    if !EXTERNAL_PORT_SOURCES.contains(&external.port_source.as_str()) {
+        return Err(format!(
+            "external_reachability[{index}].port_source 未知: {:?}",
+            external.port_source
+        ));
+    }
+    if let Some(scan_state) = external.scan_state.as_deref()
+        && !EXTERNAL_SCAN_STATES.contains(&scan_state)
+    {
+        return Err(format!(
+            "external_reachability[{index}].scan_state 未知: {scan_state:?}"
+        ));
+    }
+    if let Some(expires) = external.scan_expires_at.as_deref()
+        && expires.trim().is_empty()
+    {
+        return Err(format!(
+            "external_reachability[{index}].scan_expires_at 不能为空"
+        ));
+    }
+    if let Some(source) = external.observed_source_ip.as_deref()
+        && source.trim().is_empty()
+    {
+        return Err(format!(
+            "external_reachability[{index}].observed_source_ip 不能为空"
+        ));
+    }
+    Ok(())
 }
 
 /// 主机暴露的一条监听事实。
@@ -513,6 +626,54 @@ pub struct ExposureReachabilityDirectionFact {
     /// 认领失败分类（见 [`FAILURE_CLASSES`]）；认领成功时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<String>,
+}
+
+/// 外部地址可达性事实（v3 新增；vantage × 外部 IP:端口）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureExternalReachabilityFact {
+    /// 灯塔 vantage 标识。
+    pub vantage_id: String,
+    /// `internet` / `internal`（灯塔 kind）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    /// 灯塔节点 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    /// 客户外部 IP（IPv4）。
+    pub external_ip: String,
+    /// 地址族（本期固定 `v4`）。
+    pub family: String,
+    /// 外部地址类型（见 `EXTERNAL_ADDRESS_KINDS`）。
+    pub kind: String,
+    /// 共享属性（见 `ADDRESS_SHARING_VALUES`）；未知时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<String>,
+    /// 被测协议（固定 `tcp`）。
+    pub proto: String,
+    /// 外部端口。
+    pub port: u16,
+    /// `reachable` / `refused` / `timeout` / `unreachable` / `unknown`。
+    pub outcome: String,
+    /// 本机实际目的端口（命中入站 SYN，或来自端口映射提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    /// `confirmed` / `unconfirmed`。
+    pub terminated_at_host: String,
+    /// `syn_from_<src_ip>:<src_port>` / `not_observed` / `unavailable`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_inbound: Option<String>,
+    /// 端口来源（见 `EXTERNAL_PORT_SOURCES`）。
+    pub port_source: String,
+    /// 扫描状态（见 `EXTERNAL_SCAN_STATES`）；`port_source=atlas_hint` 时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_state: Option<String>,
+    /// 扫描缓存过期时刻（RFC3339 UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_expires_at: Option<String>,
+    /// 灯塔观测到的认证会话源 IP。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
 }
 
 #[cfg(test)]
@@ -847,7 +1008,7 @@ mod tests {
 
     fn minimal_exposure_wire_json() -> serde_json::Value {
         serde_json::json!({
-            "schema": EXTFACT_EXPOSURE_SCHEMA_V2,
+            "schema": EXTFACT_EXPOSURE_SCHEMA_V3,
             "observed_at": "2026-12-26T06:13:37Z",
             "command_id": "cmd-exposure-1",
             "topic": TOPIC_EXPOSURE,
@@ -892,10 +1053,10 @@ mod tests {
         );
 
         let full: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v3.json"))
                 .expect("full fixture");
         full.validate().expect("full fixture valid");
-        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V2);
+        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V3);
         assert_eq!(full.topic, TOPIC_EXPOSURE);
         assert_eq!(full.network_exposure_level, Some(1));
         assert_eq!(full.threat_level, THREAT_LEVEL_MEDIUM);
@@ -917,6 +1078,27 @@ mod tests {
         assert_eq!(
             full.reachability_directions[2].failure_class.as_deref(),
             Some(FAILURE_CLASS_TIMEOUT)
+        );
+        assert_eq!(full.external_reachability.len(), 2);
+        assert_eq!(full.external_reachability[0].external_ip, "203.0.113.10");
+        assert_eq!(full.external_reachability[0].port, 443);
+        assert_eq!(
+            full.external_reachability[0].terminated_at_host,
+            "confirmed"
+        );
+        assert_eq!(full.external_reachability[0].local_port, Some(443));
+        assert_eq!(full.external_reachability[0].port_source, "scan_fresh");
+        assert_eq!(
+            full.external_reachability[0].scan_state.as_deref(),
+            Some("scanned")
+        );
+        assert_eq!(
+            full.external_reachability[1].terminated_at_host,
+            "unconfirmed"
+        );
+        assert_eq!(
+            full.external_reachability[1].local_inbound.as_deref(),
+            Some("not_observed")
         );
         let back: ExposureExtendedFact =
             serde_json::from_value(serde_json::to_value(&full).expect("encode full"))
@@ -975,13 +1157,32 @@ mod tests {
             serde_json::from_value::<ExposureExtendedFact>(reachability).is_err(),
             "reachability unknown key"
         );
-        let mut directions = minimal;
+        let mut directions = minimal.clone();
         directions["reachability_directions"] = serde_json::json!([{
             "vantage_id": "internet", "direction": "outbound_only", "extra": true
         }]);
         assert!(
             serde_json::from_value::<ExposureExtendedFact>(directions).is_err(),
             "direction unknown key"
+        );
+        let mut external = minimal.clone();
+        external["external_reachability"] = serde_json::json!([{
+            "vantage_id": "internet", "external_ip": "203.0.113.10", "family": "v4",
+            "kind": "eip", "proto": "tcp", "port": 443, "outcome": "reachable",
+            "terminated_at_host": "unconfirmed", "port_source": "scan_fresh", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(external).is_err(),
+            "external_reachability unknown key"
+        );
+        // 旧 v2 载荷形状上仍可反序列化（消费方兼容），但当前版本闸门是 v3。
+        let legacy: ExposureExtendedFact =
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
+                .expect("legacy v2 decodes");
+        assert_eq!(legacy.schema, EXTFACT_EXPOSURE_SCHEMA_V2);
+        assert!(
+            legacy.validate().is_err(),
+            "v2 must fail the v3 schema gate"
         );
     }
 
@@ -999,14 +1200,14 @@ mod tests {
     #[test]
     fn exposure_validate_rejects_out_of_domain_values() {
         let base: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v3.json"))
                 .expect("fixture");
 
         type Mutation = (&'static str, Box<dyn Fn(&mut ExposureExtendedFact)>);
         let cases: Vec<Mutation> = vec![
             (
                 "schema",
-                Box::new(|f| f.schema = "wist.extfact.exposure/v3".into()),
+                Box::new(|f| f.schema = "wist.extfact.exposure/v2".into()),
             ),
             ("topic", Box::new(|f| f.topic = "process".into())),
             ("empty command_id", Box::new(|f| f.command_id.clear())),
@@ -1066,6 +1267,70 @@ mod tests {
             (
                 "zero direction binding port",
                 Box::new(|f| f.reachability_directions[0].binding_port = Some(0)),
+            ),
+            (
+                "empty external vantage",
+                Box::new(|f| f.external_reachability[0].vantage_id.clear()),
+            ),
+            (
+                "bad external ip",
+                Box::new(|f| f.external_reachability[0].external_ip = "2001:db8::1".into()),
+            ),
+            (
+                "bad external family",
+                Box::new(|f| f.external_reachability[0].family = "v6".into()),
+            ),
+            (
+                "bad external kind",
+                Box::new(|f| f.external_reachability[0].kind = "bogus".into()),
+            ),
+            (
+                "bad external sharing",
+                Box::new(|f| f.external_reachability[0].sharing = Some("sometimes".into())),
+            ),
+            (
+                "empty external proto",
+                Box::new(|f| f.external_reachability[0].proto.clear()),
+            ),
+            (
+                "zero external port",
+                Box::new(|f| f.external_reachability[0].port = 0),
+            ),
+            (
+                "bad external outcome",
+                Box::new(|f| f.external_reachability[0].outcome = "open".into()),
+            ),
+            (
+                "zero external local_port",
+                Box::new(|f| f.external_reachability[0].local_port = Some(0)),
+            ),
+            (
+                "bad terminated_at_host",
+                Box::new(|f| f.external_reachability[0].terminated_at_host = "maybe".into()),
+            ),
+            (
+                "bad local_inbound",
+                Box::new(|f| f.external_reachability[0].local_inbound = Some("heard".into())),
+            ),
+            (
+                "empty syn_from",
+                Box::new(|f| f.external_reachability[0].local_inbound = Some("syn_from_".into())),
+            ),
+            (
+                "bad port_source",
+                Box::new(|f| f.external_reachability[0].port_source = "mixed".into()),
+            ),
+            (
+                "bad scan_state",
+                Box::new(|f| f.external_reachability[0].scan_state = Some("pending".into())),
+            ),
+            (
+                "blank scan_expires_at",
+                Box::new(|f| f.external_reachability[0].scan_expires_at = Some(" ".into())),
+            ),
+            (
+                "blank observed_source_ip",
+                Box::new(|f| f.external_reachability[0].observed_source_ip = Some(String::new())),
             ),
         ];
         for (name, mutate) in cases {

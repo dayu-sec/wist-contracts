@@ -680,6 +680,676 @@ pub fn investigation_topic_ids() -> Vec<&'static str> {
     INVESTIGATION_TOPICS.iter().map(|spec| spec.id).collect()
 }
 
+// ── 客户外部地址快照（Atlas → Center，见 exposure-reachability-lighthouse.md §18.2）─
+
+/// 客户外部地址快照 schema 版本闸门。
+pub const EXTERNAL_ADDRESSES_SCHEMA_V1: &str = "wist.external_addresses/v1";
+
+/// 单份快照最多接受的地址条目数（超过截断并记 warning）。
+pub const EXTERNAL_ADDRESSES_MAX_ENTRIES: usize = 1024;
+/// 单地址最多接受的 `port_hints` 数（超过截断并记 warning）。
+pub const EXTERNAL_ADDRESS_MAX_PORT_HINTS: usize = 64;
+/// 单地址最多接受的 `port_mappings` 数（超过截断并记 warning）。
+pub const EXTERNAL_ADDRESS_MAX_PORT_MAPPINGS: usize = 64;
+
+/// 外部地址类型闭集。
+pub const EXTERNAL_ADDRESS_KINDS: &[&str] = &[
+    "eip",
+    "wan_ip",
+    "eni_public_ip",
+    "nat_public_ip",
+    "load_balancer_vip",
+    "unknown",
+];
+
+/// 共享属性闭集。
+pub const ADDRESS_SHARING_VALUES: &[&str] = &["dedicated", "shared", "unknown"];
+
+/// 地址族闭集（本期仅 IPv4）。
+pub const EXTERNAL_ADDRESS_FAMILIES: &[&str] = &["v4"];
+
+/// 端口映射协议闭集。
+pub const PORT_MAPPING_PROTO_VALUES: &[&str] = &["tcp", "udp"];
+
+/// 外部目标端口来源闭集（每个地址只取单一来源，不合并）。
+pub const EXTERNAL_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_fresh"];
+
+/// 外部端口扫描状态闭集（未扫描时省略整个 `scan`）。
+pub const EXTERNAL_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed"];
+
+/// 外部目标终止归属判定闭集。
+pub const EXTERNAL_TERMINATED_AT_HOST: &[&str] = &["confirmed", "unconfirmed"];
+
+/// 本机入站观测结论的固定 token；命中时用 `syn_from_<src_ip>:<src_port>` 前缀。
+pub const EXTERNAL_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
+pub const EXTERNAL_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
+
+/// 外部扫描策略的默认值（Center `[light]` 配置与 `external_target_policy` 共用口径）。
+pub const EXTERNAL_SCAN_DEFAULT_TTL_SECONDS: u64 = 3600;
+pub const EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES: usize = 16;
+pub const EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS: usize = 64;
+pub const EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS: usize = 256;
+pub const EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED: bool = true;
+
+/// 外部地址类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAddressKind {
+    Eip,
+    WanIp,
+    EniPublicIp,
+    NatPublicIp,
+    LoadBalancerVip,
+    #[default]
+    Unknown,
+}
+
+impl ExternalAddressKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eip => "eip",
+            Self::WanIp => "wan_ip",
+            Self::EniPublicIp => "eni_public_ip",
+            Self::NatPublicIp => "nat_public_ip",
+            Self::LoadBalancerVip => "load_balancer_vip",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "eip" => Self::Eip,
+            "wan_ip" => Self::WanIp,
+            "eni_public_ip" => Self::EniPublicIp,
+            "nat_public_ip" => Self::NatPublicIp,
+            "load_balancer_vip" => Self::LoadBalancerVip,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// 共享属性（缺省 `unknown`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressSharing {
+    Dedicated,
+    Shared,
+    #[default]
+    Unknown,
+}
+
+impl AddressSharing {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dedicated => "dedicated",
+            Self::Shared => "shared",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "dedicated" => Self::Dedicated,
+            "shared" => Self::Shared,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+
+    /// 合并两条来源时取更保守的一方（`shared` > `unknown` > `dedicated`）。
+    pub fn conservative(self, other: Self) -> Self {
+        fn rank(sharing: AddressSharing) -> u8 {
+            match sharing {
+                AddressSharing::Dedicated => 0,
+                AddressSharing::Unknown => 1,
+                AddressSharing::Shared => 2,
+            }
+        }
+        if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// 地址族（本期仅 IPv4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ExternalAddressFamily {
+    #[serde(rename = "v4")]
+    #[default]
+    V4,
+}
+
+impl ExternalAddressFamily {
+    pub const fn as_str(self) -> &'static str {
+        "v4"
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "v4" => Some(Self::V4),
+            _ => None,
+        }
+    }
+}
+
+/// 端口映射协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMappingProto {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortMappingProto {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            _ => None,
+        }
+    }
+}
+
+/// 端口映射提示（LB listener / NAT 规则；只作本机端口匹配提示，不是归属证明）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMapping {
+    pub proto: PortMappingProto,
+    pub external_port: u16,
+    pub internal_ip: String,
+    pub internal_port: u16,
+}
+
+/// 一条外部地址。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAddress {
+    pub ip: String,
+    #[serde(default)]
+    pub family: ExternalAddressFamily,
+    #[serde(default)]
+    pub kind: ExternalAddressKind,
+    #[serde(default)]
+    pub sharing: AddressSharing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_hints: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<PortMapping>,
+}
+
+/// 客户外部地址快照（`wist.external_addresses/v1`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAddressSnapshot {
+    pub schema: String,
+    pub observed_at: String,
+    #[serde(default)]
+    pub addresses: Vec<ExternalAddress>,
+}
+
+/// Center → Light 的外部目标策略（`external_target_policy`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTargetPolicy {
+    #[serde(default = "default_external_scan_ttl_seconds")]
+    pub scan_ttl_seconds: u64,
+    #[serde(default = "default_external_max_addresses")]
+    pub max_addresses: usize,
+    #[serde(default = "default_external_max_ports_per_address")]
+    pub max_ports_per_address: usize,
+    #[serde(default = "default_external_max_external_targets")]
+    pub max_external_targets: usize,
+    #[serde(default = "default_external_port_scan_enabled")]
+    pub port_scan_enabled: bool,
+}
+
+fn default_external_scan_ttl_seconds() -> u64 {
+    EXTERNAL_SCAN_DEFAULT_TTL_SECONDS
+}
+
+fn default_external_max_addresses() -> usize {
+    EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES
+}
+
+fn default_external_max_ports_per_address() -> usize {
+    EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS
+}
+
+fn default_external_max_external_targets() -> usize {
+    EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS
+}
+
+fn default_external_port_scan_enabled() -> bool {
+    EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED
+}
+
+impl Default for ExternalTargetPolicy {
+    fn default() -> Self {
+        Self {
+            scan_ttl_seconds: EXTERNAL_SCAN_DEFAULT_TTL_SECONDS,
+            max_addresses: EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES,
+            max_ports_per_address: EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS,
+            max_external_targets: EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS,
+            port_scan_enabled: EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED,
+        }
+    }
+}
+
+/// 单个地址的端口来源（闭集；每个地址只取单一来源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalPortSource {
+    AtlasHint,
+    ScanCache,
+    ScanFresh,
+}
+
+impl ExternalPortSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtlasHint => "atlas_hint",
+            Self::ScanCache => "scan_cache",
+            Self::ScanFresh => "scan_fresh",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "atlas_hint" => Self::AtlasHint,
+            "scan_cache" => Self::ScanCache,
+            "scan_fresh" => Self::ScanFresh,
+            _ => return None,
+        })
+    }
+}
+
+/// 外部端口扫描状态（闭集；未扫描时省略整个 `scan`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalScanState {
+    CacheHit,
+    Scanned,
+    Partial,
+    Failed,
+}
+
+impl ExternalScanState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CacheHit => "cache_hit",
+            Self::Scanned => "scanned",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "cache_hit" => Self::CacheHit,
+            "scanned" => Self::Scanned,
+            "partial" => Self::Partial,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// 外部目标探测结果闭集（与既有 `TargetOutcome` 同口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalTargetOutcome {
+    Reachable,
+    Refused,
+    Timeout,
+    Unreachable,
+    #[default]
+    Unknown,
+}
+
+impl ExternalTargetOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::Refused => "refused",
+            Self::Timeout => "timeout",
+            Self::Unreachable => "unreachable",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "reachable" => Self::Reachable,
+            "refused" => Self::Refused,
+            "timeout" => Self::Timeout,
+            "unreachable" => Self::Unreachable,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// 单个外部地址的扫描摘要（`ProbeResult.external_targets[].scan`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTargetScan {
+    pub state: ExternalScanState,
+    pub scanned_at: String,
+    pub expires_at: String,
+    pub open_ports_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// 单个外部 `ip:port` 的探测结果（`ProbeResult.external_targets[].results[]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTargetResult {
+    pub proto: String,
+    #[serde(default)]
+    pub family: ExternalAddressFamily,
+    pub port: u16,
+    pub outcome: ExternalTargetOutcome,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+/// 灯塔返回的外部地址探测单元（`ProbeResult.external_targets[]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTarget {
+    pub ip: String,
+    #[serde(default)]
+    pub family: ExternalAddressFamily,
+    #[serde(default)]
+    pub kind: ExternalAddressKind,
+    #[serde(default)]
+    pub sharing: AddressSharing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    pub port_source: ExternalPortSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ExternalTargetScan>,
+    /// 端口映射提示（仅作本机端口匹配提示，不是归属证明）；无映射时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<PortMapping>,
+    #[serde(default)]
+    pub results: Vec<ExternalTargetResult>,
+}
+
+/// 快照解析结果：顶层校验通过后，逐条地址校验；坏条目跳过并记入 `warnings`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAddressSnapshotParse {
+    pub snapshot: ExternalAddressSnapshot,
+    pub warnings: Vec<String>,
+}
+
+/// 解析并校验客户外部地址快照。
+///
+/// - 顶层（JSON 对象 / schema 字面量 / `observed_at` 非空 / `addresses` 为数组）不满足直接返回 `Err`；
+/// - 逐条地址校验 IPv4、闭集、端口范围与数组上限：非法条目/子项跳过并记 warning，
+///   不因单条坏数据拒绝整份快照；
+/// - `addresses` 缺失按空列表处理。
+pub fn parse_external_address_snapshot(
+    bytes: &[u8],
+) -> Result<ExternalAddressSnapshotParse, String> {
+    let raw: Value =
+        serde_json::from_slice(bytes).map_err(|err| format!("外部地址快照不是合法 JSON：{err}"))?;
+    parse_external_address_value(raw)
+}
+
+/// 同 [`parse_external_address_snapshot`]，接收已解析的 JSON 值。
+pub fn parse_external_address_value(raw: Value) -> Result<ExternalAddressSnapshotParse, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "外部地址快照必须是 JSON 对象".to_string())?;
+    let schema = object
+        .get("schema")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if schema != EXTERNAL_ADDRESSES_SCHEMA_V1 {
+        return Err(format!(
+            "外部地址快照 schema 必须是 {EXTERNAL_ADDRESSES_SCHEMA_V1}，实际是 {schema:?}"
+        ));
+    }
+    let observed_at = object
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "外部地址快照 observed_at 必须是非空字符串".to_string())?
+        .to_string();
+    let mut warnings: Vec<String> = Vec::new();
+    let raw_addresses = match object.get("addresses") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(_) => return Err("外部地址快照 addresses 必须是数组".to_string()),
+    };
+    let mut addresses = Vec::with_capacity(raw_addresses.len().min(EXTERNAL_ADDRESSES_MAX_ENTRIES));
+    for (index, item) in raw_addresses.iter().enumerate() {
+        if index >= EXTERNAL_ADDRESSES_MAX_ENTRIES {
+            warnings.push(format!(
+                "addresses 超过上限 {EXTERNAL_ADDRESSES_MAX_ENTRIES}，已忽略剩余条目"
+            ));
+            break;
+        }
+        match parse_external_address_entry(item) {
+            Ok((address, entry_warnings)) => {
+                for warning in entry_warnings {
+                    warnings.push(format!("addresses[{index}]: {warning}"));
+                }
+                addresses.push(address);
+            }
+            Err(reason) => warnings.push(format!("addresses[{index}] 已跳过：{reason}")),
+        }
+    }
+    Ok(ExternalAddressSnapshotParse {
+        snapshot: ExternalAddressSnapshot {
+            schema: EXTERNAL_ADDRESSES_SCHEMA_V1.to_string(),
+            observed_at,
+            addresses,
+        },
+        warnings,
+    })
+}
+
+fn parse_external_address_entry(item: &Value) -> Result<(ExternalAddress, Vec<String>), String> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| "条目必须是 JSON 对象".to_string())?;
+    let mut warnings = Vec::new();
+    let raw_ip = object
+        .get("ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "ip 必须是非空字符串".to_string())?;
+    let ip: Ipv4Addr = raw_ip
+        .parse()
+        .map_err(|_| format!("ip {raw_ip:?} 不是合法 IPv4 地址"))?;
+    let family = match object.get("family") {
+        None | Some(Value::Null) => ExternalAddressFamily::V4,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "family 必须是字符串".to_string())?;
+            ExternalAddressFamily::parse(text).ok_or_else(|| {
+                format!("family {text:?} 不在闭集 {EXTERNAL_ADDRESS_FAMILIES:?} 内")
+            })?
+        }
+    };
+    let kind = match object.get("kind") {
+        None | Some(Value::Null) => ExternalAddressKind::Unknown,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "kind 必须是字符串".to_string())?;
+            ExternalAddressKind::parse(text)
+                .ok_or_else(|| format!("kind {text:?} 不在闭集 {EXTERNAL_ADDRESS_KINDS:?} 内"))?
+        }
+    };
+    let sharing = match object.get("sharing") {
+        None | Some(Value::Null) => AddressSharing::Unknown,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "sharing 必须是字符串".to_string())?;
+            AddressSharing::parse(text)
+                .ok_or_else(|| format!("sharing {text:?} 不在闭集 {ADDRESS_SHARING_VALUES:?} 内"))?
+        }
+    };
+    let optional_text = |field: &str| -> Result<Option<String>, String> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(text.to_string()))
+                }
+            }
+            Some(_) => Err(format!("{field} 必须是字符串")),
+        }
+    };
+    let provider = optional_text("provider")?;
+    let external_ref = optional_text("external_ref")?;
+    let mut port_hints = Vec::new();
+    if let Some(raw_hints) = object.get("port_hints").filter(|value| !value.is_null()) {
+        let items = raw_hints
+            .as_array()
+            .ok_or_else(|| "port_hints 必须是数组".to_string())?;
+        for (index, value) in items.iter().enumerate() {
+            if index >= EXTERNAL_ADDRESS_MAX_PORT_HINTS {
+                warnings.push(format!(
+                    "port_hints 超过上限 {EXTERNAL_ADDRESS_MAX_PORT_HINTS}，已忽略剩余项"
+                ));
+                break;
+            }
+            match parse_port_number(value) {
+                Some(port) => port_hints.push(port),
+                None => warnings.push(format!(
+                    "port_hints[{index}] 非法（必须 1..=65535），已忽略"
+                )),
+            }
+        }
+        port_hints.sort_unstable();
+        port_hints.dedup();
+    }
+    let mut port_mappings = Vec::new();
+    if let Some(raw_mappings) = object.get("port_mappings").filter(|value| !value.is_null()) {
+        let items = raw_mappings
+            .as_array()
+            .ok_or_else(|| "port_mappings 必须是数组".to_string())?;
+        for (index, value) in items.iter().enumerate() {
+            if index >= EXTERNAL_ADDRESS_MAX_PORT_MAPPINGS {
+                warnings.push(format!(
+                    "port_mappings 超过上限 {EXTERNAL_ADDRESS_MAX_PORT_MAPPINGS}，已忽略剩余项"
+                ));
+                break;
+            }
+            match parse_port_mapping(value) {
+                Ok(mapping) => port_mappings.push(mapping),
+                Err(reason) => {
+                    warnings.push(format!("port_mappings[{index}] 已跳过：{reason}"));
+                }
+            }
+        }
+        port_mappings.sort_by(|left, right| {
+            (
+                left.proto.as_str(),
+                left.external_port,
+                left.internal_ip.as_str(),
+                left.internal_port,
+            )
+                .cmp(&(
+                    right.proto.as_str(),
+                    right.external_port,
+                    right.internal_ip.as_str(),
+                    right.internal_port,
+                ))
+        });
+        port_mappings.dedup();
+    }
+    Ok((
+        ExternalAddress {
+            ip: ip.to_string(),
+            family,
+            kind,
+            sharing,
+            provider,
+            external_ref,
+            port_hints,
+            port_mappings,
+        },
+        warnings,
+    ))
+}
+
+fn parse_port_number(value: &Value) -> Option<u16> {
+    let port = value.as_u64()?;
+    if (1..=65535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+fn parse_port_mapping(value: &Value) -> Result<PortMapping, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "条目必须是 JSON 对象".to_string())?;
+    let proto_text = object
+        .get("proto")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| "proto 必须是字符串".to_string())?;
+    let proto = PortMappingProto::parse(proto_text)
+        .ok_or_else(|| format!("proto {proto_text:?} 不在闭集 {PORT_MAPPING_PROTO_VALUES:?} 内"))?;
+    let external_port = object
+        .get("external_port")
+        .and_then(parse_port_number)
+        .ok_or_else(|| "external_port 必须是 1..=65535 的整数".to_string())?;
+    let internal_ip_text = object
+        .get("internal_ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "internal_ip 必须是非空字符串".to_string())?;
+    let internal_ip: Ipv4Addr = internal_ip_text
+        .parse()
+        .map_err(|_| format!("internal_ip {internal_ip_text:?} 不是合法 IPv4 地址"))?;
+    let internal_port = object
+        .get("internal_port")
+        .and_then(parse_port_number)
+        .ok_or_else(|| "internal_port 必须是 1..=65535 的整数".to_string())?;
+    Ok(PortMapping {
+        proto,
+        external_port,
+        internal_ip: internal_ip.to_string(),
+        internal_port,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,6 +1566,450 @@ mod tests {
         assert_eq!(
             investigation_report_schema("telemetry-health"),
             "wist.investigation.telemetry-health/v1"
+        );
+    }
+
+    #[test]
+    fn external_address_snapshot_accepts_the_contract_shape() {
+        let raw = serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": [
+                {
+                    "ip": "203.0.113.10",
+                    "family": "v4",
+                    "kind": "eip",
+                    "sharing": "dedicated",
+                    "provider": "tencentcloud",
+                    "external_ref": "eip-xxxx",
+                    "port_hints": [443, 80, 443],
+                    "port_mappings": [
+                        { "proto": "tcp", "external_port": 443, "internal_ip": "10.0.0.5", "internal_port": 8443 }
+                    ]
+                }
+            ]
+        });
+        let parsed = parse_external_address_value(raw).expect("snapshot");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.snapshot.schema, EXTERNAL_ADDRESSES_SCHEMA_V1);
+        assert_eq!(parsed.snapshot.observed_at, "2026-12-28T07:00:00Z");
+        let address = &parsed.snapshot.addresses[0];
+        assert_eq!(address.ip, "203.0.113.10");
+        assert_eq!(address.family, ExternalAddressFamily::V4);
+        assert_eq!(address.kind, ExternalAddressKind::Eip);
+        assert_eq!(address.sharing, AddressSharing::Dedicated);
+        assert_eq!(address.provider.as_deref(), Some("tencentcloud"));
+        assert_eq!(address.external_ref.as_deref(), Some("eip-xxxx"));
+        assert_eq!(address.port_hints, vec![80, 443]);
+        assert_eq!(address.port_mappings.len(), 1);
+        assert_eq!(address.port_mappings[0].proto, PortMappingProto::Tcp);
+        assert_eq!(address.port_mappings[0].external_port, 443);
+        assert_eq!(address.port_mappings[0].internal_ip, "10.0.0.5");
+        assert_eq!(address.port_mappings[0].internal_port, 8443);
+    }
+
+    #[test]
+    fn external_address_snapshot_rejects_bad_top_level() {
+        for bad in [
+            b"not-json".as_slice(),
+            br#"[]"#.as_slice(),
+            br#"{"schema":"wist.external_addresses/v2","observed_at":"2026-12-28T07:00:00Z","addresses":[]}"#.as_slice(),
+            br#"{"schema":"wist.external_addresses/v1","observed_at":"","addresses":[]}"#.as_slice(),
+            br#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z","addresses":{}}"#.as_slice(),
+        ] {
+            assert!(parse_external_address_snapshot(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn external_address_snapshot_allows_empty_and_missing_addresses() {
+        let empty = parse_external_address_snapshot(
+            br#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z","addresses":[]}"#,
+        )
+        .expect("empty");
+        assert!(empty.snapshot.addresses.is_empty());
+        assert!(empty.warnings.is_empty());
+
+        let missing = parse_external_address_snapshot(
+            br#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z"}"#,
+        )
+        .expect("missing addresses");
+        assert!(missing.snapshot.addresses.is_empty());
+    }
+
+    #[test]
+    fn external_address_snapshot_skips_bad_entries_with_warnings() {
+        let raw = serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": [
+                { "ip": "2001:db8::1", "family": "v4", "kind": "eip" },
+                { "ip": "203.0.113.20", "family": "v6", "kind": "eip" },
+                { "ip": "203.0.113.30", "kind": "bogus" },
+                { "ip": "203.0.113.40", "sharing": "sometimes" },
+                {
+                    "ip": "203.0.113.50",
+                    "kind": "wan_ip",
+                    "port_hints": [0, 65536, 22],
+                    "port_mappings": [
+                        { "proto": "tcp", "external_port": 70000, "internal_ip": "10.0.0.1", "internal_port": 80 },
+                        { "proto": "sctp", "external_port": 80, "internal_ip": "10.0.0.1", "internal_port": 8080 },
+                        { "proto": "tcp", "external_port": 80, "internal_ip": "bad", "internal_port": 8080 },
+                        { "proto": "udp", "external_port": 53, "internal_ip": "10.0.0.2", "internal_port": 5353 }
+                    ]
+                },
+                { "ip": "203.0.113.60" }
+            ]
+        });
+        let parsed = parse_external_address_value(raw).expect("snapshot");
+        assert_eq!(parsed.snapshot.addresses.len(), 2);
+        let wan = &parsed.snapshot.addresses[0];
+        assert_eq!(wan.ip, "203.0.113.50");
+        assert_eq!(wan.kind, ExternalAddressKind::WanIp);
+        assert_eq!(wan.sharing, AddressSharing::Unknown);
+        assert_eq!(wan.port_hints, vec![22]);
+        assert_eq!(wan.port_mappings.len(), 1);
+        assert_eq!(wan.port_mappings[0].proto, PortMappingProto::Udp);
+        assert_eq!(wan.port_mappings[0].internal_port, 5353);
+        let bare = &parsed.snapshot.addresses[1];
+        assert_eq!(bare.ip, "203.0.113.60");
+        assert_eq!(bare.kind, ExternalAddressKind::Unknown);
+        // 4 条坏条目 + 2 条 port_hints 坏项 + 3 条 port_mappings 坏项。
+        assert_eq!(parsed.warnings.len(), 9, "{:?}", parsed.warnings);
+        assert!(parsed.warnings.iter().any(|w| w.contains("addresses[0]")));
+        assert!(parsed.warnings.iter().any(|w| w.contains("port_hints[0]")));
+    }
+
+    #[test]
+    fn external_address_snapshot_truncates_arrays_with_warnings() {
+        let hints: Vec<u16> = (1..=(EXTERNAL_ADDRESS_MAX_PORT_HINTS as u16 + 1)).collect();
+        let entries: Vec<serde_json::Value> = (0..(EXTERNAL_ADDRESSES_MAX_ENTRIES + 1))
+            .map(|index| {
+                let octet_a = (index / 250 + 1) as u8;
+                let octet_d = (index % 250 + 1) as u8;
+                serde_json::json!({ "ip": format!("203.0.{octet_a}.{octet_d}") })
+            })
+            .collect();
+        let raw = serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": [{
+                "ip": "203.0.113.10",
+                "port_hints": hints,
+            }]
+        });
+        let parsed = parse_external_address_value(raw).expect("snapshot");
+        assert_eq!(
+            parsed.snapshot.addresses[0].port_hints.len(),
+            EXTERNAL_ADDRESS_MAX_PORT_HINTS
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("port_hints 超过上限"))
+        );
+
+        let many = serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": entries
+        });
+        let parsed = parse_external_address_value(many).expect("many");
+        assert_eq!(
+            parsed.snapshot.addresses.len(),
+            EXTERNAL_ADDRESSES_MAX_ENTRIES
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("addresses 超过上限"))
+        );
+    }
+
+    #[test]
+    fn external_target_policy_defaults_and_serde_shape() {
+        let policy = ExternalTargetPolicy::default();
+        assert_eq!(policy.scan_ttl_seconds, 3600);
+        assert_eq!(policy.max_addresses, 16);
+        assert_eq!(policy.max_ports_per_address, 64);
+        assert_eq!(policy.max_external_targets, 256);
+        assert!(policy.port_scan_enabled);
+        let json = serde_json::to_value(&policy).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "scan_ttl_seconds": 3600,
+                "max_addresses": 16,
+                "max_ports_per_address": 64,
+                "max_external_targets": 256,
+                "port_scan_enabled": true
+            })
+        );
+        // 缺省字段回落默认值；旧 payload 可解码。
+        let decoded: ExternalTargetPolicy =
+            serde_json::from_value(serde_json::json!({ "max_external_targets": 8 }))
+                .expect("decode");
+        assert_eq!(decoded.max_external_targets, 8);
+        assert_eq!(decoded.scan_ttl_seconds, 3600);
+        assert_eq!(
+            AddressSharing::Dedicated.conservative(AddressSharing::Shared),
+            AddressSharing::Shared
+        );
+        assert_eq!(
+            AddressSharing::Shared.conservative(AddressSharing::Unknown),
+            AddressSharing::Shared
+        );
+    }
+
+    #[test]
+    fn external_address_snapshot_serializes_minimal_shape_and_round_trips() {
+        let parsed = parse_external_address_value(serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": [{ "ip": "203.0.113.7" }]
+        }))
+        .expect("snapshot");
+        let value = serde_json::to_value(&parsed.snapshot).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema": "wist.external_addresses/v1",
+                "observed_at": "2026-12-28T07:00:00Z",
+                "addresses": [{
+                    "ip": "203.0.113.7",
+                    "family": "v4",
+                    "kind": "unknown",
+                    "sharing": "unknown"
+                }]
+            }),
+            "空的可选字段必须省略"
+        );
+        let decoded: ExternalAddressSnapshot = serde_json::from_value(value).expect("decode");
+        assert_eq!(decoded, parsed.snapshot);
+    }
+
+    #[test]
+    fn external_address_snapshot_allows_null_addresses_and_skips_malformed_fields() {
+        let null_addresses = parse_external_address_value(serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": null
+        }))
+        .expect("null addresses");
+        assert!(null_addresses.snapshot.addresses.is_empty());
+        assert!(null_addresses.warnings.is_empty());
+
+        let parsed = parse_external_address_value(serde_json::json!({
+            "schema": "wist.external_addresses/v1",
+            "observed_at": "2026-12-28T07:00:00Z",
+            "addresses": [
+                { "ip": "203.0.113.1", "provider": 7 },
+                { "ip": "203.0.113.2", "port_hints": "443" },
+                { "ip": "203.0.113.3", "port_mappings": {} },
+                {
+                    "ip": "203.0.113.4",
+                    "kind": "load_balancer_vip",
+                    "sharing": "shared",
+                    "port_mappings": [
+                        { "proto": "tcp", "external_port": 443, "internal_ip": "10.0.0.2", "internal_port": 8443 },
+                        { "proto": "tcp", "external_port": 443, "internal_ip": "10.0.0.1", "internal_port": 8443 },
+                        { "proto": "tcp", "external_port": 443, "internal_ip": "10.0.0.2", "internal_port": 8443 }
+                    ]
+                }
+            ]
+        }))
+        .expect("snapshot");
+        assert_eq!(parsed.snapshot.addresses.len(), 1, "坏字段条目必须跳过");
+        let kept = &parsed.snapshot.addresses[0];
+        assert_eq!(kept.ip, "203.0.113.4");
+        assert_eq!(kept.kind, ExternalAddressKind::LoadBalancerVip);
+        assert_eq!(kept.sharing, AddressSharing::Shared);
+        assert_eq!(kept.port_mappings.len(), 2, "重复映射去重");
+        assert_eq!(
+            kept.port_mappings
+                .iter()
+                .map(|mapping| mapping.internal_ip.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10.0.0.1", "10.0.0.2"],
+            "映射按 (proto, external_port, internal_ip, internal_port) 排序"
+        );
+        assert_eq!(parsed.warnings.len(), 3, "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn external_address_closed_sets_are_unique_and_match_their_parsers() {
+        for (list, parse, as_str) in [
+            (
+                EXTERNAL_ADDRESS_KINDS,
+                (|s: &str| ExternalAddressKind::parse(s).map(ExternalAddressKind::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "kind",
+            ),
+            (
+                ADDRESS_SHARING_VALUES,
+                (|s: &str| AddressSharing::parse(s).map(AddressSharing::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "sharing",
+            ),
+            (
+                EXTERNAL_ADDRESS_FAMILIES,
+                (|s: &str| ExternalAddressFamily::parse(s).map(ExternalAddressFamily::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "family",
+            ),
+            (
+                PORT_MAPPING_PROTO_VALUES,
+                (|s: &str| PortMappingProto::parse(s).map(PortMappingProto::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "proto",
+            ),
+        ] {
+            let unique: std::collections::BTreeSet<&str> = list.iter().copied().collect();
+            assert_eq!(unique.len(), list.len(), "{as_str} 闭集不能重复");
+            for value in list {
+                assert_eq!(parse(value), Some(*value), "{as_str}: {value}");
+            }
+            assert!(parse("__nope__").is_none(), "{as_str} 不接受闭集外值");
+        }
+    }
+
+    #[test]
+    fn external_target_closed_sets_are_unique_and_match_their_parsers() {
+        for (list, parse, label) in [
+            (
+                EXTERNAL_PORT_SOURCES,
+                (|s: &str| ExternalPortSource::parse(s).map(ExternalPortSource::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "port_source",
+            ),
+            (
+                EXTERNAL_SCAN_STATES,
+                (|s: &str| ExternalScanState::parse(s).map(ExternalScanState::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "scan_state",
+            ),
+            (
+                crate::extended_fact::REACHABILITY_OUTCOMES,
+                (|s: &str| ExternalTargetOutcome::parse(s).map(ExternalTargetOutcome::as_str))
+                    as fn(&str) -> Option<&'static str>,
+                "outcome",
+            ),
+        ] {
+            let unique: std::collections::BTreeSet<&str> = list.iter().copied().collect();
+            assert_eq!(unique.len(), list.len(), "{label} 闭集不能重复");
+            for value in list {
+                assert_eq!(parse(value), Some(*value), "{label}: {value}");
+            }
+            assert!(parse("__nope__").is_none(), "{label} 不接受闭集外值");
+        }
+        assert_eq!(EXTERNAL_TERMINATED_AT_HOST, &["confirmed", "unconfirmed"]);
+        assert_eq!(
+            EXTERNAL_LOCAL_INBOUND_TOKENS,
+            &["not_observed", "unavailable"]
+        );
+    }
+
+    #[test]
+    fn external_target_wire_shape_round_trips() {
+        let raw = serde_json::json!({
+            "ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "provider": "tencentcloud",
+            "external_ref": "eip-xxxx",
+            "port_source": "scan_fresh",
+            "scan": {
+                "state": "scanned",
+                "scanned_at": "2026-12-28T07:40:00Z",
+                "expires_at": "2026-12-28T08:40:00Z",
+                "open_ports_count": 1,
+                "truncated": false,
+                "detail": ""
+            },
+            "results": [{
+                "proto": "tcp",
+                "family": "v4",
+                "port": 443,
+                "outcome": "reachable",
+                "latency_ms": 3,
+                "started_at": "2026-12-28T07:42:55.120Z",
+                "finished_at": "2026-12-28T07:42:55.123Z"
+            }]
+        });
+        let target: ExternalTarget = serde_json::from_value(raw.clone()).expect("decode");
+        assert_eq!(target.port_source, ExternalPortSource::ScanFresh);
+        assert_eq!(target.kind, ExternalAddressKind::Eip);
+        assert_eq!(target.sharing, AddressSharing::Dedicated);
+        assert_eq!(target.results[0].outcome, ExternalTargetOutcome::Reachable);
+        assert_eq!(target.results[0].port, 443);
+        assert_eq!(serde_json::to_value(&target).expect("encode"), raw);
+
+        let bare: ExternalTarget = serde_json::from_value(serde_json::json!({
+            "ip": "203.0.113.11",
+            "port_source": "atlas_hint"
+        }))
+        .expect("bare target");
+        assert!(bare.scan.is_none());
+        assert!(bare.results.is_empty());
+        assert_eq!(bare.kind, ExternalAddressKind::Unknown);
+
+        // port_mappings 为可选追加字段；有值可往返，未知键整份拒收。
+        let with_mappings: ExternalTarget = serde_json::from_value(serde_json::json!({
+            "ip": "203.0.113.10",
+            "port_source": "atlas_hint",
+            "port_mappings": [{
+                "proto": "tcp",
+                "external_port": 443,
+                "internal_ip": "10.0.0.5",
+                "internal_port": 8443
+            }]
+        }))
+        .expect("target with mappings");
+        assert_eq!(with_mappings.port_mappings.len(), 1);
+        assert_eq!(with_mappings.port_mappings[0].internal_port, 8443);
+        let mut unknown = raw.clone();
+        unknown
+            .as_object_mut()
+            .expect("object")
+            .insert("extra".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<ExternalTarget>(unknown).is_err(),
+            "ExternalTarget 未知键必须拒收"
+        );
+    }
+
+    #[test]
+    fn address_sharing_conservative_matrix_is_total_and_commutative() {
+        let all = [
+            AddressSharing::Dedicated,
+            AddressSharing::Unknown,
+            AddressSharing::Shared,
+        ];
+        for left in all {
+            for right in all {
+                let merged = left.conservative(right);
+                assert_eq!(merged, right.conservative(left), "可交换");
+                assert_eq!(merged.conservative(left), merged, "幂等");
+            }
+        }
+        assert_eq!(
+            AddressSharing::Dedicated.conservative(AddressSharing::Unknown),
+            AddressSharing::Unknown
+        );
+        assert_eq!(
+            AddressSharing::Unknown.conservative(AddressSharing::Dedicated),
+            AddressSharing::Unknown
+        );
+        assert_eq!(
+            AddressSharing::Dedicated.conservative(AddressSharing::Shared),
+            AddressSharing::Shared
+        );
+        assert_eq!(
+            AddressSharing::Shared.conservative(AddressSharing::Shared),
+            AddressSharing::Shared
         );
     }
 }
