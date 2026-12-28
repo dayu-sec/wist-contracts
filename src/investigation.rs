@@ -715,7 +715,7 @@ pub const PORT_MAPPING_PROTO_VALUES: &[&str] = &["tcp", "udp"];
 pub const EXTERNAL_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_fresh"];
 
 /// 外部端口扫描状态闭集（未扫描时省略整个 `scan`）。
-pub const EXTERNAL_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed"];
+pub const EXTERNAL_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed", "pending"];
 
 /// 外部目标终止归属判定闭集。
 pub const EXTERNAL_TERMINATED_AT_HOST: &[&str] = &["confirmed", "unconfirmed"];
@@ -982,6 +982,7 @@ pub enum ExternalScanState {
     Scanned,
     Partial,
     Failed,
+    Pending,
 }
 
 impl ExternalScanState {
@@ -991,6 +992,7 @@ impl ExternalScanState {
             Self::Scanned => "scanned",
             Self::Partial => "partial",
             Self::Failed => "failed",
+            Self::Pending => "pending",
         }
     }
 
@@ -1000,6 +1002,7 @@ impl ExternalScanState {
             "scanned" => Self::Scanned,
             "partial" => Self::Partial,
             "failed" => Self::Failed,
+            "pending" => Self::Pending,
             _ => return None,
         })
     }

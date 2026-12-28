@@ -1322,7 +1322,7 @@ mod tests {
             ),
             (
                 "bad scan_state",
-                Box::new(|f| f.external_reachability[0].scan_state = Some("pending".into())),
+                Box::new(|f| f.external_reachability[0].scan_state = Some("weird".into())),
             ),
             (
                 "blank scan_expires_at",
