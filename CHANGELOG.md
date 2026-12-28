@@ -3,6 +3,14 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.1] - 2026-12-28
+
+### 新增
+
+- 外部端口扫描状态闭集 `EXTERNAL_SCAN_STATES` / `ExternalScanState` 新增 `pending`：
+  灯塔 claim 只读扫描缓存，缓存缺失/过期时返回 `scan.state=pending`（扫描进行中），
+  避免认领被冷扫描阻塞；消费方将 `pending` 视为扫描未完成，不读成「未暴露」。
+
 ## [0.27.0] - 2026-12-28
 
 ### 新增
