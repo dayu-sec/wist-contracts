@@ -1069,6 +1069,9 @@ pub struct ExternalTargetResult {
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 灯塔发起本次探测时使用的本地源端口（可选；用于本机入站 SYN 唯一归属）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
     pub started_at: String,
     pub finished_at: String,
 }
@@ -1938,6 +1941,7 @@ mod tests {
                 "port": 443,
                 "outcome": "reachable",
                 "latency_ms": 3,
+                "source_port": 51234,
                 "started_at": "2026-12-28T07:42:55.120Z",
                 "finished_at": "2026-12-28T07:42:55.123Z"
             }]
@@ -1948,6 +1952,7 @@ mod tests {
         assert_eq!(target.sharing, AddressSharing::Dedicated);
         assert_eq!(target.results[0].outcome, ExternalTargetOutcome::Reachable);
         assert_eq!(target.results[0].port, 443);
+        assert_eq!(target.results[0].source_port, Some(51234));
         assert_eq!(serde_json::to_value(&target).expect("encode"), raw);
 
         let bare: ExternalTarget = serde_json::from_value(serde_json::json!({
