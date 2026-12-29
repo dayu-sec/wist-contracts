@@ -446,8 +446,9 @@ fn validate_external_reachability_fact(
 ) -> Result<(), String> {
     use crate::investigation::{
         ADDRESS_SHARING_VALUES, EXTERNAL_ADDRESS_FAMILIES, EXTERNAL_ADDRESS_KINDS,
-        EXTERNAL_LOCAL_INBOUND_SYN_PREFIX, EXTERNAL_LOCAL_INBOUND_TOKENS, EXTERNAL_PORT_SOURCES,
-        EXTERNAL_SCAN_STATES, EXTERNAL_TERMINATED_AT_HOST,
+        EXTERNAL_INBOUND_MATCH_VALUES, EXTERNAL_LOCAL_INBOUND_SYN_PREFIX,
+        EXTERNAL_LOCAL_INBOUND_TOKENS, EXTERNAL_PORT_SOURCES, EXTERNAL_SCAN_STATES,
+        EXTERNAL_TERMINATED_AT_HOST,
     };
     if external.vantage_id.trim().is_empty() {
         return Err(format!(
@@ -538,6 +539,20 @@ fn validate_external_reachability_fact(
     {
         return Err(format!(
             "external_reachability[{index}].observed_source_ip 不能为空"
+        ));
+    }
+    if let Some(inbound_match) = external.inbound_match.as_deref()
+        && !EXTERNAL_INBOUND_MATCH_VALUES.contains(&inbound_match)
+    {
+        return Err(format!(
+            "external_reachability[{index}].inbound_match 未知: {inbound_match:?}"
+        ));
+    }
+    if let Some(hops) = external.marker_hops
+        && !(1..=64).contains(&hops)
+    {
+        return Err(format!(
+            "external_reachability[{index}].marker_hops 必须在 1..=64，实际是 {hops}"
         ));
     }
     Ok(())
@@ -674,6 +689,24 @@ pub struct ExposureExternalReachabilityFact {
     /// 灯塔观测到的认证会话源 IP。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_source_ip: Option<String>,
+    /// 本机入站 SYN 的归属依据（见 `EXTERNAL_INBOUND_MATCH_VALUES`）；未确认/未命中时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_match: Option<String>,
+    /// 探测信标基准 TTL（灯塔下发）；旧灯塔省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_ttl: Option<u8>,
+    /// 探测信标基准 TOS 字节（DSCP 位于高 6 位）；旧灯塔省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_tos: Option<u8>,
+    /// 命中的入站 SYN 与信标 TTL 的跳数差（1..=64）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_hops: Option<u8>,
+    /// DSCP 被中间设备清零、退回 TTL 信标归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dscp_cleared: Option<bool>,
+    /// 存在多条候选或与其它外部目标共享入站 SYN，无法唯一归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_ambiguous: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1100,6 +1133,16 @@ mod tests {
             full.external_reachability[1].local_inbound.as_deref(),
             Some("not_observed")
         );
+        assert_eq!(
+            full.external_reachability[0].inbound_match.as_deref(),
+            Some("probe_marker")
+        );
+        assert_eq!(full.external_reachability[0].marker_ttl, Some(195));
+        assert_eq!(full.external_reachability[0].marker_tos, Some(28));
+        assert_eq!(full.external_reachability[0].marker_hops, Some(6));
+        assert_eq!(full.external_reachability[0].dscp_cleared, Some(false));
+        assert_eq!(full.external_reachability[1].inbound_ambiguous, Some(true));
+        assert!(full.external_reachability[1].inbound_match.is_none());
         let back: ExposureExtendedFact =
             serde_json::from_value(serde_json::to_value(&full).expect("encode full"))
                 .expect("roundtrip");
@@ -1331,6 +1374,18 @@ mod tests {
             (
                 "blank observed_source_ip",
                 Box::new(|f| f.external_reachability[0].observed_source_ip = Some(String::new())),
+            ),
+            (
+                "bad inbound_match",
+                Box::new(|f| f.external_reachability[0].inbound_match = Some("hearsay".into())),
+            ),
+            (
+                "zero marker_hops",
+                Box::new(|f| f.external_reachability[0].marker_hops = Some(0)),
+            ),
+            (
+                "too large marker_hops",
+                Box::new(|f| f.external_reachability[0].marker_hops = Some(65)),
             ),
         ];
         for (name, mutate) in cases {

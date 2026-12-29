@@ -724,6 +724,9 @@ pub const EXTERNAL_TERMINATED_AT_HOST: &[&str] = &["confirmed", "unconfirmed", "
 pub const EXTERNAL_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
 pub const EXTERNAL_LOCAL_INBOUND_SYN_PREFIX: &str = "syn_from_";
 
+/// 外部目标本机入站 SYN 的归属依据闭集（与报告行 `inbound_match` token 一致）。
+pub const EXTERNAL_INBOUND_MATCH_VALUES: &[&str] = &["source_tuple", "probe_marker", "legacy"];
+
 /// 外部扫描策略的默认值（Center `[light]` 配置与 `external_target_policy` 共用口径）。
 pub const EXTERNAL_SCAN_DEFAULT_TTL_SECONDS: u64 = 3600;
 pub const EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES: usize = 16;

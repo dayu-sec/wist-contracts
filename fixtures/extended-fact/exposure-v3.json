@@ -105,7 +105,12 @@
       "port_source": "scan_fresh",
       "scan_state": "scanned",
       "scan_expires_at": "2026-12-28T08:40:00Z",
-      "observed_source_ip": "198.51.100.7"
+      "observed_source_ip": "198.51.100.7",
+      "inbound_match": "probe_marker",
+      "marker_ttl": 195,
+      "marker_tos": 28,
+      "marker_hops": 6,
+      "dscp_cleared": false
     },
     {
       "vantage_id": "internet-lh1",
@@ -124,7 +129,8 @@
       "port_source": "scan_fresh",
       "scan_state": "scanned",
       "scan_expires_at": "2026-12-28T08:40:00Z",
-      "observed_source_ip": "198.51.100.7"
+      "observed_source_ip": "198.51.100.7",
+      "inbound_ambiguous": true
     }
   ]
 }

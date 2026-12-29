@@ -3,6 +3,16 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.4] - 2026-12-29
+
+### 新增
+
+- 暴露面扩展事实 `ExposureExternalReachabilityFact`（`wist.extfact.exposure/v3`）新增可选归属证据字段：
+  `inbound_match`（闭集 `EXTERNAL_INBOUND_MATCH_VALUES`: `source_tuple` / `probe_marker` / `legacy`）、
+  `marker_ttl` / `marker_tos`（灯塔下发探测信标基准）、`marker_hops`（`1..=64`）、
+  `dscp_cleared`、`inbound_ambiguous`；旧事实缺这些字段仍可读。
+  `validate()` 对新增闭集/范围做校验。
+
 ## [0.27.3] - 2026-12-29
 
 ### 新增
