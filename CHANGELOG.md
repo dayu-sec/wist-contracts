@@ -3,6 +3,13 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.2] - 2026-12-28
+
+### 新增
+
+- `ExternalTargetResult` 新增可选 `source_port`：灯塔外部探测使用的本地源端口，
+  供 agentd 将本机入站 SYN 唯一归属到对应外部目标（NAT 改写源端口时消费方应保持 `unconfirmed`）。
+
 ## [0.27.1] - 2026-12-28
 
 ### 新增
