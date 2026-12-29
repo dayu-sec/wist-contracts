@@ -64,6 +64,13 @@ pub struct GovernedSoftware {
     /// 包名（如 `postgresql-16`）；取不到时空串。
     #[serde(default)]
     pub package_name: String,
+    /// 规范产品 id（跨平台归一用的键，如 `postgresql`）；取不到时空串。
+    ///
+    /// 与 `package_name` 不合并：包名带发行版/版本段，补丁与 advisory 按包发；
+    /// 产品 id 只服务「同一个软件在不同平台/发行版下归一成一条」，由边缘的软件身份
+    /// 解析器给出（`discovery::software_identity`）。旧生产者不带这个字段时是空串。
+    #[serde(default)]
+    pub product_id: String,
     /// 声称版本（原样）；取不到时空串。
     #[serde(default)]
     pub version: String,
@@ -306,6 +313,7 @@ mod tests {
                 port: 5432,
             }],
             package_name: "postgresql-16".to_string(),
+            product_id: "postgresql".to_string(),
             version: "16.4-1".to_string(),
             source: "path_package".to_string(),
             roles: vec!["middleware".to_string()],

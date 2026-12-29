@@ -521,6 +521,7 @@ mod tests {
             executable: String::new(),
             listeners: Vec::new(),
             package_name: String::new(),
+            product_id: String::new(),
             version: String::new(),
             source: String::new(),
             roles: Vec::new(),

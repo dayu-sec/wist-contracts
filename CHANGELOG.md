@@ -3,6 +3,14 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.5] - 2026-12-29
+
+### 新增
+
+- `GovernedSoftware`（DSNAP `governed_software[]`）新增可选 `product_id`（规范产品 id，
+  跨平台归一用的键，如 `postgresql`；取不到时为空串）。与 `package_name` 不合并：包名带
+  发行版/版本段，补丁与 advisory 按包发。旧生产者不带该字段时反序列化为空串。
+
 ## [0.27.4] - 2026-12-29
 
 ### 新增
