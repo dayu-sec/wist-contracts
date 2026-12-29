@@ -3,6 +3,14 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.3] - 2026-12-29
+
+### 新增
+
+- `EXTERNAL_TERMINATED_AT_HOST` 闭集新增 `not_exposed`：
+  可达但本机入站观测（观测器可用、时间窗可验证）未匹配到可归属入站 SYN 时，
+  判定该目标未到达本机（无暴露面）。
+
 ## [0.27.2] - 2026-12-28
 
 ### 新增

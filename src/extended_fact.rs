@@ -658,7 +658,7 @@ pub struct ExposureExternalReachabilityFact {
     /// 本机实际目的端口（命中入站 SYN，或来自端口映射提示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_port: Option<u16>,
-    /// `confirmed` / `unconfirmed`。
+    /// `confirmed` / `unconfirmed` / `not_exposed`。
     pub terminated_at_host: String,
     /// `syn_from_<src_ip>:<src_port>` / `not_observed` / `unavailable`。
     #[serde(default, skip_serializing_if = "Option::is_none")]

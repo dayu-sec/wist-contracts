@@ -445,7 +445,8 @@ const INVESTIGATION_TOPICS_ARRAY: [InvestigationTopicSpec; 8] = [
     InvestigationTopicSpec {
         id: "weak-passwords",
         title: "弱口令",
-        summary: "用随独立弱口令字典库下发的弱口令字典核对本机账号口令（仅本机比对，不回传哈希/明文）",
+        summary:
+            "用随独立弱口令字典库下发的弱口令字典核对本机账号口令（仅本机比对，不回传哈希/明文）",
         kind: InvestigationTopicKind::EvidenceTable,
         execution_shape: InvestigationExecutionShape::OneShot,
         side_effect: InvestigationSideEffect::None,
@@ -717,8 +718,8 @@ pub const EXTERNAL_PORT_SOURCES: &[&str] = &["atlas_hint", "scan_cache", "scan_f
 /// 外部端口扫描状态闭集（未扫描时省略整个 `scan`）。
 pub const EXTERNAL_SCAN_STATES: &[&str] = &["cache_hit", "scanned", "partial", "failed", "pending"];
 
-/// 外部目标终止归属判定闭集。
-pub const EXTERNAL_TERMINATED_AT_HOST: &[&str] = &["confirmed", "unconfirmed"];
+/// 外部目标终止归属判定闭集：确认到达本机 / 无法确认 / 未到达本机（无暴露）。
+pub const EXTERNAL_TERMINATED_AT_HOST: &[&str] = &["confirmed", "unconfirmed", "not_exposed"];
 
 /// 本机入站观测结论的固定 token；命中时用 `syn_from_<src_ip>:<src_port>` 前缀。
 pub const EXTERNAL_LOCAL_INBOUND_TOKENS: &[&str] = &["not_observed", "unavailable"];
@@ -1709,12 +1710,10 @@ mod tests {
             parsed.snapshot.addresses[0].port_hints.len(),
             EXTERNAL_ADDRESS_MAX_PORT_HINTS
         );
-        assert!(
-            parsed
-                .warnings
-                .iter()
-                .any(|w| w.contains("port_hints 超过上限"))
-        );
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("port_hints 超过上限")));
 
         let many = serde_json::json!({
             "schema": "wist.external_addresses/v1",
@@ -1726,12 +1725,10 @@ mod tests {
             parsed.snapshot.addresses.len(),
             EXTERNAL_ADDRESSES_MAX_ENTRIES
         );
-        assert!(
-            parsed
-                .warnings
-                .iter()
-                .any(|w| w.contains("addresses 超过上限"))
-        );
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("addresses 超过上限")));
     }
 
     #[test]
@@ -1910,7 +1907,10 @@ mod tests {
             }
             assert!(parse("__nope__").is_none(), "{label} 不接受闭集外值");
         }
-        assert_eq!(EXTERNAL_TERMINATED_AT_HOST, &["confirmed", "unconfirmed"]);
+        assert_eq!(
+            EXTERNAL_TERMINATED_AT_HOST,
+            &["confirmed", "unconfirmed", "not_exposed"]
+        );
         assert_eq!(
             EXTERNAL_LOCAL_INBOUND_TOKENS,
             &["not_observed", "unavailable"]
