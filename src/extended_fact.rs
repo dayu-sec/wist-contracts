@@ -5,7 +5,8 @@
 //! 目前包含两类：
 //! * 进程扩展事实 `wist.extfact.process/v1`（`process` 调查题）；
 //! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可达性）；
-//!   当前版本为 v3（新增外部地址可达性 `external_reachability[]`，见 §18.5）。
+//!   当前版本为 v4（在 v3 `external_reachability[]` 基础上补齐探测会话元信息、
+//!   全量外部地址扫描清单与命题列表，见 §18.5）。
 //!
 //! * **产出方**：agentd 调查任务完成时，与调查报告（`IVSREP` → evidence）分开；
 //!   调查报告不因扩展事实改变。
@@ -33,6 +34,16 @@ pub const EXTFACT_EXPOSURE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
 
 /// 暴露面扩展事实 v3 版本闸门（新增客户外部地址可达性 `external_reachability`）。
 pub const EXTFACT_EXPOSURE_SCHEMA_V3: &str = "wist.extfact.exposure/v3";
+
+/// 暴露面扩展事实 v4 版本闸门（外部地址实测补给：探测会话元信息、
+/// 全量外部地址扫描清单、逐目标证据字段与命题列表）。
+pub const EXTFACT_EXPOSURE_SCHEMA_V4: &str = "wist.extfact.exposure/v4";
+
+/// 外部地址实测命题的判定分类（见 [`ExposureExternalClaimFact::verdict`]）。
+pub const EXTERNAL_CLAIM_VERDICTS: &[&str] = &["proof", "disproof", "undecided"];
+
+/// 灯塔外部地址探测模式闭集（与灯塔 `ProbeResult.mode` 同口径）。
+pub const EXTERNAL_PROBE_MODES: &[&str] = &["existing_listener", "test_listener"];
 
 /// 调查题 id：与 `InvestigationSurface` 的 `exposure` 面同名。
 pub const TOPIC_EXPOSURE: &str = "exposure";
@@ -263,7 +274,7 @@ pub struct ExtendedFactAccount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureExtendedFact {
-    /// 固定 `wist.extfact.exposure/v3`（见 [`EXTFACT_EXPOSURE_SCHEMA_V3`]）。
+    /// 固定 `wist.extfact.exposure/v4`（见 [`EXTFACT_EXPOSURE_SCHEMA_V4`]）。
     pub schema: String,
     /// 调查观测时刻（RFC3339，UTC）。Atlas 按它做新旧判定。
     pub observed_at: String,
@@ -288,14 +299,23 @@ pub struct ExposureExtendedFact {
     /// 外部地址可达性：客户外部 IP 经灯塔实测的结果（v3 新增）；无外部目标时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
+    /// 外部地址实测的探测会话元信息（v4 新增；每台灯塔一条）；未执行时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_probes: Vec<ExposureExternalProbeFact>,
+    /// 外部地址清单（v4 新增；地址粒度，含 0 开放端口被跳过的地址）；未执行时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_targets: Vec<ExposureExternalTargetFact>,
+    /// 外部地址实测的报告命题与证据（v4 新增；证明/证伪/未决）；未执行时省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_claims: Vec<ExposureExternalClaimFact>,
 }
 
 impl ExposureExtendedFact {
     /// 版本闸门与闭集校验（schema / topic / 必填非空 / 等级与威胁映射一致）。
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V3 {
+        if self.schema != EXTFACT_EXPOSURE_SCHEMA_V4 {
             return Err(format!(
-                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V3}，实际是 {:?}",
+                "schema 必须是 {EXTFACT_EXPOSURE_SCHEMA_V4}，实际是 {:?}",
                 self.schema
             ));
         }
@@ -436,8 +456,125 @@ impl ExposureExtendedFact {
         for (index, external) in self.external_reachability.iter().enumerate() {
             validate_external_reachability_fact(index, external)?;
         }
+        for (index, probe) in self.external_probes.iter().enumerate() {
+            validate_external_probe_fact(index, probe)?;
+        }
+        for (index, target) in self.external_targets.iter().enumerate() {
+            validate_external_target_fact(index, target)?;
+        }
+        for (index, claim) in self.external_claims.iter().enumerate() {
+            validate_external_claim_fact(index, claim)?;
+        }
         Ok(())
     }
+}
+
+fn validate_external_probe_fact(
+    index: usize,
+    probe: &ExposureExternalProbeFact,
+) -> Result<(), String> {
+    if probe.vantage_id.trim().is_empty() {
+        return Err(format!("external_probes[{index}].vantage_id 不能为空"));
+    }
+    for (field, value) in [
+        ("vantage_network", probe.vantage_network.as_deref()),
+        ("lighthouse_label", probe.lighthouse_label.as_deref()),
+        ("observed_source_ip", probe.observed_source_ip.as_deref()),
+        ("probe_id", probe.probe_id.as_deref()),
+        ("started_at", probe.started_at.as_deref()),
+        ("finished_at", probe.finished_at.as_deref()),
+    ] {
+        if let Some(text) = value
+            && text.trim().is_empty()
+        {
+            return Err(format!("external_probes[{index}].{field} 不能为空"));
+        }
+    }
+    if let Some(mode) = probe.mode.as_deref()
+        && !EXTERNAL_PROBE_MODES.contains(&mode)
+    {
+        return Err(format!("external_probes[{index}].mode 未知: {mode:?}"));
+    }
+    Ok(())
+}
+
+fn validate_external_target_fact(
+    index: usize,
+    target: &ExposureExternalTargetFact,
+) -> Result<(), String> {
+    use crate::investigation::{
+        ADDRESS_SHARING_VALUES, EXTERNAL_ADDRESS_FAMILIES, EXTERNAL_ADDRESS_KINDS,
+        EXTERNAL_PORT_SOURCES, EXTERNAL_SCAN_STATES,
+    };
+    let ip = target.external_ip.trim();
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!(
+            "external_targets[{index}].external_ip 必须是 IPv4: {:?}",
+            target.external_ip
+        ));
+    }
+    if !EXTERNAL_ADDRESS_FAMILIES.contains(&target.family.as_str()) {
+        return Err(format!(
+            "external_targets[{index}].family 未知: {:?}",
+            target.family
+        ));
+    }
+    if !EXTERNAL_ADDRESS_KINDS.contains(&target.kind.as_str()) {
+        return Err(format!(
+            "external_targets[{index}].kind 未知: {:?}",
+            target.kind
+        ));
+    }
+    if let Some(sharing) = target.sharing.as_deref()
+        && !ADDRESS_SHARING_VALUES.contains(&sharing)
+    {
+        return Err(format!(
+            "external_targets[{index}].sharing 未知: {sharing:?}"
+        ));
+    }
+    if !EXTERNAL_PORT_SOURCES.contains(&target.port_source.as_str()) {
+        return Err(format!(
+            "external_targets[{index}].port_source 未知: {:?}",
+            target.port_source
+        ));
+    }
+    if let Some(state) = target.scan_state.as_deref()
+        && !EXTERNAL_SCAN_STATES.contains(&state)
+    {
+        return Err(format!(
+            "external_targets[{index}].scan_state 未知: {state:?}"
+        ));
+    }
+    for (field, value) in [
+        ("scan_scanned_at", target.scan_scanned_at.as_deref()),
+        ("scan_expires_at", target.scan_expires_at.as_deref()),
+    ] {
+        if let Some(text) = value
+            && text.trim().is_empty()
+        {
+            return Err(format!("external_targets[{index}].{field} 不能为空"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_external_claim_fact(
+    index: usize,
+    claim: &ExposureExternalClaimFact,
+) -> Result<(), String> {
+    if !EXTERNAL_CLAIM_VERDICTS.contains(&claim.verdict.as_str()) {
+        return Err(format!(
+            "external_claims[{index}].verdict 未知: {:?}",
+            claim.verdict
+        ));
+    }
+    if claim.claim.trim().is_empty() {
+        return Err(format!("external_claims[{index}].claim 不能为空"));
+    }
+    if claim.evidence.trim().is_empty() {
+        return Err(format!("external_claims[{index}].evidence 不能为空"));
+    }
+    Ok(())
 }
 
 fn validate_external_reachability_fact(
@@ -553,6 +690,33 @@ fn validate_external_reachability_fact(
     {
         return Err(format!(
             "external_reachability[{index}].marker_hops 必须在 1..=64，实际是 {hops}"
+        ));
+    }
+    if let Some(ttl) = external.hit_ttl
+        && ttl == 0
+    {
+        return Err(format!("external_reachability[{index}].hit_ttl 必须大于 0"));
+    }
+    for (field, value) in [
+        ("started_at", external.started_at.as_deref()),
+        ("finished_at", external.finished_at.as_deref()),
+    ] {
+        if let Some(text) = value
+            && text.trim().is_empty()
+        {
+            return Err(format!("external_reachability[{index}].{field} 不能为空"));
+        }
+    }
+    if let Some(source_ip) = external.source_ip.as_deref()
+        && source_ip.trim().parse::<std::net::IpAddr>().is_err()
+    {
+        return Err(format!(
+            "external_reachability[{index}].source_ip 必须是 IP 地址: {source_ip:?}"
+        ));
+    }
+    if external.source_port == Some(0) {
+        return Err(format!(
+            "external_reachability[{index}].source_port 必须大于 0"
         ));
     }
     Ok(())
@@ -707,6 +871,125 @@ pub struct ExposureExternalReachabilityFact {
     /// 存在多条候选或与其它外部目标共享入站 SYN，无法唯一归属。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound_ambiguous: Option<bool>,
+    /// 本次探测耗时（毫秒）；灯塔未返回时省略（v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// 本目标探测窗口开始（RFC3339 UTC）；灯塔未返回时省略（v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// 本目标探测窗口结束（RFC3339 UTC）；灯塔未返回时省略（v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// 命中的入站 SYN 的 TTL（v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_ttl: Option<u8>,
+    /// 命中的入站 SYN 的 TOS 字节（DSCP 位于高 6 位；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_tos: Option<u8>,
+    /// 灯塔本地源 IP（NAT 前；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// 灯塔本地源端口（NAT 前；v4 新增）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+}
+
+/// 外部地址实测的探测会话元信息（v4 新增；每台灯塔一条）。
+///
+/// 对应调查报告的「观测：灯塔 …（模式：…，任务号 …）；窗口 … .. …」与「覆盖：读到/被拒/跳过」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureExternalProbeFact {
+    /// 灯塔 vantage 标识。
+    pub vantage_id: String,
+    /// `internet` / `internal`（灯塔 kind）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_kind: Option<String>,
+    /// 灯塔节点 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_id: Option<String>,
+    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；旧版/未上报时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage_network: Option<String>,
+    /// 灯塔展示名（`host:port`）；配置缺失时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_label: Option<String>,
+    /// 灯塔观测到的认证会话源 IP。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_ip: Option<String>,
+    /// 灯塔侧探测任务号（`prb_...`）；旧灯塔不返回时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
+    /// 探测模式（见 [`EXTERNAL_PROBE_MODES`]）；未知时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// 本次探测窗口开始（RFC3339 UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// 本次探测窗口结束（RFC3339 UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// 外部地址实测的覆盖（读到 / 被拒 / 跳过）。
+    pub coverage: ExposureCoverageFact,
+}
+
+/// 外部地址实测的覆盖计数（读到 / 被拒 / 跳过）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureCoverageFact {
+    /// 读到并参与判定的结果数。
+    pub read: u32,
+    /// 被灯塔拒绝/未授权的目标数。
+    pub rejected: u32,
+    /// 被跳过的目标数（如扫描已完成且无开放端口）。
+    pub skipped: u32,
+}
+
+/// 外部地址清单的一项（v4 新增；地址粒度）。
+///
+/// 含 0 开放端口而被跳过探测的地址——它们在 `external_reachability[]` 里没有任何结果行，
+/// 但仍属于已扫描集合，不能因此被读成「未暴露」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureExternalTargetFact {
+    /// 客户外部 IP（IPv4）。
+    pub external_ip: String,
+    /// 地址族（本期固定 `v4`）。
+    pub family: String,
+    /// 外部地址类型（见 `EXTERNAL_ADDRESS_KINDS`）。
+    pub kind: String,
+    /// 共享属性（见 `ADDRESS_SHARING_VALUES`）；未知时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<String>,
+    /// 端口来源（见 `EXTERNAL_PORT_SOURCES`）。
+    pub port_source: String,
+    /// 扫描状态（见 `EXTERNAL_SCAN_STATES`）；无扫描时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_state: Option<String>,
+    /// 扫描开始时刻（RFC3339 UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_scanned_at: Option<String>,
+    /// 扫描缓存过期时刻（RFC3339 UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_expires_at: Option<String>,
+    /// 扫描命中的开放端口数（可为 0）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_open_ports_count: Option<u32>,
+    /// 扫描结果是否被截断；截断时不得读成「无暴露」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_truncated: Option<bool>,
+}
+
+/// 外部地址实测的一条命题（v4 新增；与调查报告「证明 / 证伪 / 未决」同口径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureExternalClaimFact {
+    /// `proof` / `disproof` / `undecided`（见 [`EXTERNAL_CLAIM_VERDICTS`]）。
+    pub verdict: String,
+    /// 命题。
+    pub claim: String,
+    /// 证据。
+    pub evidence: String,
 }
 
 #[cfg(test)]
@@ -718,7 +1001,19 @@ mod tests {
     #[test]
     fn wire_vocabulary_literals_are_stable() {
         assert_eq!(EXTFACT_PROCESS_SCHEMA_V1, "wist.extfact.process/v1");
+        assert_eq!(EXTFACT_EXPOSURE_SCHEMA_V1, "wist.extfact.exposure/v1");
+        assert_eq!(EXTFACT_EXPOSURE_SCHEMA_V2, "wist.extfact.exposure/v2");
+        assert_eq!(EXTFACT_EXPOSURE_SCHEMA_V3, "wist.extfact.exposure/v3");
+        assert_eq!(EXTFACT_EXPOSURE_SCHEMA_V4, "wist.extfact.exposure/v4");
         assert_eq!(TOPIC_PROCESS, "process");
+        assert_eq!(
+            EXTERNAL_PROBE_MODES,
+            ["existing_listener", "test_listener"].as_slice()
+        );
+        assert_eq!(
+            EXTERNAL_CLAIM_VERDICTS,
+            ["proof", "disproof", "undecided"].as_slice()
+        );
         assert_eq!(ACCOUNT_KIND_UNIX_UID, "unix-uid");
         assert_eq!(ACCOUNT_KIND_WINDOWS_SID, "windows-sid");
         assert_eq!(ACCOUNT_KINDS, ["unix-uid", "windows-sid"].as_slice());
@@ -1041,7 +1336,7 @@ mod tests {
 
     fn minimal_exposure_wire_json() -> serde_json::Value {
         serde_json::json!({
-            "schema": EXTFACT_EXPOSURE_SCHEMA_V3,
+            "schema": EXTFACT_EXPOSURE_SCHEMA_V4,
             "observed_at": "2026-12-26T06:13:37Z",
             "command_id": "cmd-exposure-1",
             "topic": TOPIC_EXPOSURE,
@@ -1086,10 +1381,10 @@ mod tests {
         );
 
         let full: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v3.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v4.json"))
                 .expect("full fixture");
         full.validate().expect("full fixture valid");
-        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V3);
+        assert_eq!(full.schema, EXTFACT_EXPOSURE_SCHEMA_V4);
         assert_eq!(full.topic, TOPIC_EXPOSURE);
         assert_eq!(full.network_exposure_level, Some(1));
         assert_eq!(full.threat_level, THREAT_LEVEL_MEDIUM);
@@ -1143,6 +1438,36 @@ mod tests {
         assert_eq!(full.external_reachability[0].dscp_cleared, Some(false));
         assert_eq!(full.external_reachability[1].inbound_ambiguous, Some(true));
         assert!(full.external_reachability[1].inbound_match.is_none());
+        assert_eq!(full.external_reachability[0].latency_ms, Some(3));
+        assert_eq!(
+            full.external_reachability[0].started_at.as_deref(),
+            Some("2026-12-28T07:44:59Z")
+        );
+        assert_eq!(full.external_reachability[0].hit_ttl, Some(189));
+        assert_eq!(full.external_reachability[0].hit_tos, Some(28));
+        assert_eq!(
+            full.external_reachability[0].source_ip.as_deref(),
+            Some("198.51.100.7")
+        );
+        assert_eq!(full.external_reachability[0].source_port, Some(51234));
+        assert!(full.external_reachability[1].latency_ms.is_none());
+        assert_eq!(full.external_probes.len(), 1);
+        assert_eq!(
+            full.external_probes[0].lighthouse_label.as_deref(),
+            Some("light.example:2034")
+        );
+        assert_eq!(
+            full.external_probes[0].mode.as_deref(),
+            Some("existing_listener")
+        );
+        assert_eq!(full.external_probes[0].coverage.read, 2);
+        assert_eq!(full.external_probes[0].coverage.skipped, 1);
+        assert_eq!(full.external_targets.len(), 2);
+        assert_eq!(full.external_targets[1].scan_open_ports_count, Some(0));
+        assert_eq!(full.external_targets[0].scan_truncated, Some(false));
+        assert_eq!(full.external_claims.len(), 2);
+        assert_eq!(full.external_claims[0].verdict, "proof");
+        assert_eq!(full.external_claims[1].verdict, "disproof");
         let back: ExposureExtendedFact =
             serde_json::from_value(serde_json::to_value(&full).expect("encode full"))
                 .expect("roundtrip");
@@ -1218,15 +1543,52 @@ mod tests {
             serde_json::from_value::<ExposureExtendedFact>(external).is_err(),
             "external_reachability unknown key"
         );
-        // 旧 v2 载荷形状上仍可反序列化（消费方兼容），但当前版本闸门是 v3。
+        let mut probe = minimal.clone();
+        probe["external_probes"] = serde_json::json!([{
+            "vantage_id": "internet", "coverage": { "read": 0, "rejected": 0, "skipped": 0 },
+            "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(probe).is_err(),
+            "external_probes unknown key"
+        );
+        let mut target = minimal.clone();
+        target["external_targets"] = serde_json::json!([{
+            "external_ip": "203.0.113.10", "family": "v4", "kind": "eip",
+            "port_source": "scan_fresh", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(target).is_err(),
+            "external_targets unknown key"
+        );
+        let mut claim = minimal.clone();
+        claim["external_claims"] = serde_json::json!([{
+            "verdict": "proof", "claim": "x", "evidence": "y", "extra": true
+        }]);
+        assert!(
+            serde_json::from_value::<ExposureExtendedFact>(claim).is_err(),
+            "external_claims unknown key"
+        );
+        // 旧 v2 载荷形状上仍可反序列化（消费方兼容），但当前版本闸门是 v4。
         let legacy: ExposureExtendedFact =
             serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v2.json"))
                 .expect("legacy v2 decodes");
         assert_eq!(legacy.schema, EXTFACT_EXPOSURE_SCHEMA_V2);
         assert!(
             legacy.validate().is_err(),
-            "v2 must fail the v3 schema gate"
+            "v2 must fail the v4 schema gate"
         );
+        let legacy_v3: ExposureExtendedFact =
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v3.json"))
+                .expect("legacy v3 decodes");
+        assert_eq!(legacy_v3.schema, EXTFACT_EXPOSURE_SCHEMA_V3);
+        assert!(
+            legacy_v3.validate().is_err(),
+            "v3 must fail the v4 schema gate"
+        );
+        assert!(legacy_v3.external_probes.is_empty());
+        assert!(legacy_v3.external_targets.is_empty());
+        assert!(legacy_v3.external_claims.is_empty());
     }
 
     #[test]
@@ -1243,14 +1605,14 @@ mod tests {
     #[test]
     fn exposure_validate_rejects_out_of_domain_values() {
         let base: ExposureExtendedFact =
-            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v3.json"))
+            serde_json::from_str(include_str!("../fixtures/extended-fact/exposure-v4.json"))
                 .expect("fixture");
 
         type Mutation = (&'static str, Box<dyn Fn(&mut ExposureExtendedFact)>);
         let cases: Vec<Mutation> = vec![
             (
                 "schema",
-                Box::new(|f| f.schema = "wist.extfact.exposure/v2".into()),
+                Box::new(|f| f.schema = "wist.extfact.exposure/v3".into()),
             ),
             ("topic", Box::new(|f| f.topic = "process".into())),
             ("empty command_id", Box::new(|f| f.command_id.clear())),
@@ -1386,6 +1748,82 @@ mod tests {
             (
                 "too large marker_hops",
                 Box::new(|f| f.external_reachability[0].marker_hops = Some(65)),
+            ),
+            (
+                "zero hit_ttl",
+                Box::new(|f| f.external_reachability[0].hit_ttl = Some(0)),
+            ),
+            (
+                "blank external started_at",
+                Box::new(|f| f.external_reachability[0].started_at = Some(" ".into())),
+            ),
+            (
+                "bad external source_ip",
+                Box::new(|f| f.external_reachability[0].source_ip = Some("not-an-ip".into())),
+            ),
+            (
+                "zero external source_port",
+                Box::new(|f| f.external_reachability[0].source_port = Some(0)),
+            ),
+            (
+                "empty probe vantage",
+                Box::new(|f| f.external_probes[0].vantage_id.clear()),
+            ),
+            (
+                "bad probe mode",
+                Box::new(|f| f.external_probes[0].mode = Some("bogus".into())),
+            ),
+            (
+                "blank probe probe_id",
+                Box::new(|f| f.external_probes[0].probe_id = Some(" ".into())),
+            ),
+            (
+                "bad target ip",
+                Box::new(|f| f.external_targets[0].external_ip = "2001:db8::1".into()),
+            ),
+            (
+                "bad target kind",
+                Box::new(|f| f.external_targets[0].kind = "bogus".into()),
+            ),
+            (
+                "bad target port_source",
+                Box::new(|f| f.external_targets[0].port_source = "mixed".into()),
+            ),
+            (
+                "bad target scan_state",
+                Box::new(|f| f.external_targets[0].scan_state = Some("weird".into())),
+            ),
+            (
+                "bad claim verdict",
+                Box::new(|f| f.external_claims[0].verdict = "guess".into()),
+            ),
+            (
+                "empty claim",
+                Box::new(|f| f.external_claims[0].claim.clear()),
+            ),
+            (
+                "empty claim evidence",
+                Box::new(|f| f.external_claims[0].evidence.clear()),
+            ),
+            (
+                "blank probe vantage_network",
+                Box::new(|f| f.external_probes[0].vantage_network = Some(" ".into())),
+            ),
+            (
+                "blank probe lighthouse_label",
+                Box::new(|f| f.external_probes[0].lighthouse_label = Some(String::new())),
+            ),
+            (
+                "bad target sharing",
+                Box::new(|f| f.external_targets[0].sharing = Some("sometimes".into())),
+            ),
+            (
+                "blank target scan_scanned_at",
+                Box::new(|f| f.external_targets[0].scan_scanned_at = Some(" ".into())),
+            ),
+            (
+                "bad target family",
+                Box::new(|f| f.external_targets[0].family = "v6".into()),
             ),
         ];
         for (name, mutate) in cases {

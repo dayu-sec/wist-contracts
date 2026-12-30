@@ -3,6 +3,24 @@
 本文件记录 `wist-contracts` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.6] - 2026-12-30
+
+### 新增
+
+- 暴露面扩展事实升到 `wist.extfact.exposure/v4`（`EXTFACT_EXPOSURE_SCHEMA_V4`），把
+  调查报告里已有但 v3 事实装不下的内容补进结构化数据：
+  - `ExposureExternalReachabilityFact` 新增可选证据字段：`latency_ms`、`started_at` /
+    `finished_at`（本目标探测窗口）、`hit_ttl` / `hit_tos`（命中的入站 SYN）、`source_ip` /
+    `source_port`（灯塔本地源元组，NAT 前）；
+  - 顶层新增 `external_probes[]`（`ExposureExternalProbeFact`：灯塔展示名、模式、任务号、
+    探测窗口与 `ExposureCoverageFact` 覆盖计数）、`external_targets[]`
+    （`ExposureExternalTargetFact`：地址粒度扫描清单，含 0 开放端口被跳过的地址）、
+    `external_claims[]`（`ExposureExternalClaimFact`：证明/证伪/未决的命题与证据）；
+  - 新增闭集 `EXTERNAL_PROBE_MODES`（`existing_listener` / `test_listener`）与
+    `EXTERNAL_CLAIM_VERDICTS`（`proof` / `disproof` / `undecided`）；`validate()` 逐项校验。
+- 新增 `fixtures/extended-fact/exposure-v4.json`；v1/v2/v3 载荷仍可反序列化（消费方兼容），
+  但 `validate()` 版本闸门切到 v4。
+
 ## [0.27.5] - 2026-12-29
 
 ### 新增
