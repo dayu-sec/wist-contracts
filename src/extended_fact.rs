@@ -4,7 +4,7 @@
 //! 暴露面见 `exposure-reachability-lighthouse.md` §14。
 //! 目前包含两类：
 //! * 进程扩展事实 `wist.extfact.process/v1`（`process` 调查题）；
-//! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可达性）；
+//! * 暴露面扩展事实 `wist.extfact.exposure/v1`（`exposure` 调查题：主机监听 + 网络可访问性）；
 //!   当前版本为 v4（在 v3 `external_reachability[]` 基础上补齐探测会话元信息、
 //!   全量外部地址扫描清单与命题列表，见 §18.5）。
 //!
@@ -32,7 +32,7 @@ pub const EXTFACT_EXPOSURE_SCHEMA_V1: &str = "wist.extfact.exposure/v1";
 /// 暴露面扩展事实 v2 版本闸门（新增灯塔侧网段、方向结论与逐灯塔方向事实）。
 pub const EXTFACT_EXPOSURE_SCHEMA_V2: &str = "wist.extfact.exposure/v2";
 
-/// 暴露面扩展事实 v3 版本闸门（新增客户外部地址可达性 `external_reachability`）。
+/// 暴露面扩展事实 v3 版本闸门（新增客户外部地址可访问性 `external_reachability`）。
 pub const EXTFACT_EXPOSURE_SCHEMA_V3: &str = "wist.extfact.exposure/v3";
 
 /// 暴露面扩展事实 v4 版本闸门（外部地址实测补给：探测会话元信息、
@@ -78,7 +78,7 @@ pub fn network_exposure_threat_level(level: Option<u8>) -> &'static str {
 /// 监听 `bind_scope` 闭集。
 pub const BIND_SCOPES: &[&str] = &["all", "specific", "loopback"];
 
-/// 可达性测量结果闭集。
+/// 可访问性测量结果闭集。
 pub const REACHABILITY_OUTCOMES: &[&str] =
     &["reachable", "refused", "timeout", "unreachable", "unknown"];
 
@@ -296,7 +296,7 @@ pub struct ExposureExtendedFact {
     /// 逐灯塔的方向结论（含认领失败/无可测目标等无逐端口行的灯塔）；空时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
-    /// 外部地址可达性：客户外部 IP 经灯塔实测的结果（v3 新增）；无外部目标时省略。
+    /// 外部地址可访问性：客户外部 IP 经灯塔实测的结果（v3 新增）；无外部目标时省略。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
     /// 外部地址实测的探测会话元信息（v4 新增；每台灯塔一条）；未执行时省略。
@@ -744,7 +744,7 @@ pub struct ExposureListenerFact {
     pub process_names: Vec<String>,
 }
 
-/// 网络暴露的一条可达性实测事实（vantage × 协议/地址族/端口）。
+/// 网络暴露的一条可访问性实测事实（vantage × 协议/地址族/端口）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureReachabilityFact {
@@ -807,7 +807,7 @@ pub struct ExposureReachabilityDirectionFact {
     pub failure_class: Option<String>,
 }
 
-/// 外部地址可达性事实（v3 新增；vantage × 外部 IP:端口）。
+/// 外部地址可访问性事实（v3 新增；vantage × 外部 IP:端口）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureExternalReachabilityFact {

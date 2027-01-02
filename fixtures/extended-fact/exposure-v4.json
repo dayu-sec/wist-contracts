@@ -188,8 +188,8 @@
     },
     {
       "verdict": "disproof",
-      "claim": "其余 1 个可达的外部 IP:端口 终止在本机",
-      "evidence": "tcp/v4/203.0.113.10:8443（DSCP 7）在各自探测窗口内均无可归属本机入站 SYN → terminated_at_host=not_exposed（可达 ≠ 终止在本机，可能停在客户其他主机 / LB / 反代 / NAT）"
+      "claim": "其余 1 个可访问的外部 IP:端口 终止在本机",
+      "evidence": "tcp/v4/203.0.113.10:8443（DSCP 7）在各自探测窗口内均无可归属本机入站 SYN → terminated_at_host=not_exposed（可访问 ≠ 终止在本机，可能停在客户其他主机 / LB / 反代 / NAT）"
     }
   ]
 }
